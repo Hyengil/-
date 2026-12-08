@@ -66,14 +66,19 @@ def strip_frontmatter(t):
     return re.sub(r"\A---\n.*?\n---\n", "", t, flags=re.S)
 
 
-def load_key():
+def load_env(name):
     env = HERE / ".env"
     if not env.exists():
         return None
     for line in read(env).splitlines():
-        if line.strip().startswith("ANTHROPIC_API_KEY="):
-            return line.split("=", 1)[1].strip().strip('"').strip("'")
+        if line.strip().startswith(name + "="):
+            v = line.split("=", 1)[1].strip().strip('"').strip("'")
+            return v or None
     return None
+
+
+def load_key():
+    return load_env("ANTHROPIC_API_KEY")
 
 
 # ----------------------------------------------------------------- 모델 호출
@@ -90,6 +95,71 @@ class Caller:
             if not key:
                 sys.exit("키가 없습니다: 도구\\자동집필\\.env 에 ANTHROPIC_API_KEY=... 한 줄을 직접 넣어 주세요.")
             self.client = anthropic.Anthropic(api_key=key, max_retries=4)
+        # GPT 교차검수(선택): 키와 모델이 있으면 검수 단계마다 같이 돈다
+        self.gpt_model = load_env("OPENAI_MODEL")
+        self.gpt = None
+        if load_env("OPENAI_API_KEY") and self.gpt_model:
+            if dry_run:
+                self.gpt = "dry"
+            else:
+                import openai
+                self.gpt = openai.OpenAI(api_key=load_env("OPENAI_API_KEY"), max_retries=4)
+        elif dry_run and os.environ.get("MOCK_GPT"):
+            self.gpt, self.gpt_model = "dry", "mock-gpt"
+        # GPT 단가(1M 토큰당 달러). .env의 OPENAI_PRICE_IN / OPENAI_PRICE_OUT, 없으면 0으로 두고 토큰만 기록
+        self.gpt_price = (float(load_env("OPENAI_PRICE_IN") or 0), float(load_env("OPENAI_PRICE_OUT") or 0))
+
+    def gpt_call(self, tag, system_text, user_text, schema=None, effort="medium"):
+        """GPT 한 번 부르기. 키가 없으면 None."""
+        if not self.gpt:
+            return None
+        if self.budget is not None and self.spent >= self.budget:
+            raise BudgetExceeded(f"예산 {self.budget}달러에 닿았습니다(지금까지 {self.spent:.2f}달러).")
+        if self.gpt == "dry":
+            out = Caller._fake(tag, schema)
+            uin, uout = 1000, 500
+        else:
+            kw = {"model": self.gpt_model, "instructions": system_text, "input": user_text,
+                  "max_output_tokens": 32000}
+            if self.gpt_model.startswith(("gpt-5", "o")):
+                kw["reasoning"] = {"effort": effort}
+            if schema:
+                kw["text"] = {"format": {"type": "json_schema", "name": "result", "schema": schema, "strict": True}}
+            try:
+                r = self.gpt.responses.create(**kw)
+            except Exception as e:      # GPT가 실패해도 Claude 검수로 계속 간다. 실패는 보고에 남긴다
+                msg = f"GPT-{tag} 실패: {type(e).__name__}: {str(e)[:300]}"
+                print("  " + msg, flush=True)
+                report(self.work, "GPT 교차검수 실패", msg)
+                return None
+            out = r.output_text
+            uin, uout = r.usage.input_tokens or 0, r.usage.output_tokens or 0
+        usd = (uin * self.gpt_price[0] + uout * self.gpt_price[1]) / 1e6
+        self.spent += usd
+        rec = {"t": datetime.datetime.now().isoformat(timespec="seconds"), "tag": "GPT-" + tag,
+               "model": self.gpt_model, "usd": round(usd, 4), "total": round(self.spent, 4),
+               "input_tokens": uin, "output_tokens": uout}
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(f"  [GPT-{tag}] {usd:.3f}$ (누적 {self.spent:.2f}$)", flush=True)
+        if schema:
+            try:
+                return json.loads(out)
+            except Exception:
+                return None
+        return out
+
+    def cross_critique(self, tag, system_blocks, prompt, effort="high"):
+        """Claude와 GPT가 각각 문제를 찾고 합친다. 둘 다 '문제 없음'이면 '문제 없음'."""
+        a = self.call(tag, system_blocks, prompt, effort=effort).strip()
+        b = self.gpt_call(tag, "\n\n".join(t for t, _ in system_blocks), prompt)
+        b = (b or "").strip()
+        parts = []
+        if a and a != "문제 없음":
+            parts.append("[Claude 검사]\n" + a)
+        if b and b != "문제 없음":
+            parts.append("[GPT 검사]\n" + b)
+        return "\n\n".join(parts) if parts else "문제 없음"
 
     def _spent_so_far(self):
         total = 0.0
@@ -248,7 +318,7 @@ def cmd_plan(c, work, theme):
                "작가 확인 단계라도 멈추지 않는다: 스스로 정해서 진행하고, 작가만 정할 수 있는 큰 갈림길만 "
                "파일 끝 '작가 확인' 칸에 3개 이하로 적는다. 파일 내용 외의 말은 쓰지 않는다.")
         draft = c.call(f"plan{n}", system, ask, effort="high")
-        crit = c.call(f"plan{n}-검사", system,
+        crit = c.cross_critique(f"plan{n}-검사", system,
                       f"작가 주제:\n{theme}\n\n앞 기획 파일:\n{prev or '(없음)'}\n\n검사할 {n}단계 초안:\n{draft}\n\n"
                       "이 초안에서 '문제'만 찾아라: 설정 붕괴, 들어갈 때·나올 때 같은 인과의 구멍, 앞 파일과의 모순, "
                       "주인공 성향과 어긋남, 무난해서 재미가 떨어지는 선택(시그니처가 될 수 있는데 평범한 것을 고름), "
@@ -347,7 +417,7 @@ def cmd_arcs(c, work, episodes, upto=None):
                "성장 사다리의 '한계 체험 → 선택지 소거 → 획득 사건', 시그니처 재등장 표, 연대기의 공개 시점을 회차에 박는다. "
                "같은 패턴의 회차가 3화 넘게 이어지지 않게 한다. 마지막에 '자기 검사' 3줄. 파일 내용 외의 말은 쓰지 않는다.")
         table = c.call(f"아크{a['번호']}", system, ask, effort="high")
-        crit = c.call(f"아크{a['번호']}-검사", system,
+        crit = c.cross_critique(f"아크{a['번호']}-검사", system,
                       f"직전 아크 회차표:\n{prev_tables or '(첫 아크)'}\n\n검사할 회차표:\n{table}\n\n"
                       "문제만 찾아라: 기획·연대기와의 모순, 빠진 회차, 인과 구멍, 장치 없는 회차 3연속, 같은 패턴 반복, "
                       "핵심 카드를 너무 일찍 씀, 주인공 우위 상실이 길어짐. '- [화] 문제 → 고칠 방향' 한 줄씩. "
@@ -458,11 +528,21 @@ def cmd_write(c, work, start, end):
                      "must_fix: 반드시 고칠 것(인용 + 고칠 방향, 자동 검사 E 항목 포함). "
                      "author_needed: 규칙으로 정할 수 없어 작가만 정할 수 있는 것(대개 비어 있다). "
                      "summary: 이 화에서 일어난 일 한 줄.", effort="medium", max_tokens=16000, schema=REVIEW_SCHEMA)
+        gptrev = c.gpt_call(f"review{n}화", "\n\n".join(t for t, _ in sys_review),
+                            f"{ctx}\n\n===== 검수할 {n}화 =====\n{draft}\n\n===== 자동 검사 결과 =====\n{lint_out}\n\n"
+                            "must_fix: 반드시 고칠 것(인용 + 고칠 방향). author_needed: 작가만 정할 수 있는 것(대개 비어 있다). "
+                            "summary: 이 화에서 일어난 일 한 줄.", schema=REVIEW_SCHEMA)
+        if gptrev:
+            rev["must_fix"] = ([f"[Claude] {x}" for x in rev["must_fix"]]
+                               + [f"[GPT] {x}" for x in gptrev.get("must_fix", [])])
+            rev["author_needed"] += [f"[GPT] {x}" for x in gptrev.get("author_needed", [])]
         final = draft
         if rev["must_fix"]:
             final = c.call(f"revise{n}화", sys_write, (ctx,
                            f"===== 초고 =====\n{draft}\n\n===== 고칠 것 =====\n" + "\n".join(f"- {x}" for x in rev["must_fix"])
-                           + "\n\n고칠 것을 모두 반영한 원고 전체를 다시 써라. 고칠 것과 상관없는 문장은 그대로 둔다. "
+                           + "\n\n두 검수자의 지적이 겹치면 한 번만 고치고, 서로 어긋나면 규칙과 장부에 맞는 쪽을 따른다. "
+                             "규칙이 '고치지 말 것'으로 정한 것(비결함 목록)은 지적이 있어도 두지 않는다.\n"
+                             "고칠 것을 모두 반영한 원고 전체를 다시 써라. 고칠 것과 상관없는 문장은 그대로 둔다. "
                              "원고 외의 말은 쓰지 않는다."), effort="high")
             write(path, final)
         led = c.call(f"ledger{n}화", [("너는 연재 장부 관리자다. 확정된 사실만 짧게 기록한다.", False)],
@@ -498,8 +578,8 @@ def save_state(work, state):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["plan", "feedback", "arcs", "write", "all", "cost"])
-    ap.add_argument("--work", required=True, help="작품 폴더 이름(집필시스템\\작품\\<이름>)")
+    ap.add_argument("cmd", choices=["plan", "feedback", "arcs", "write", "all", "cost", "gpt-models"])
+    ap.add_argument("--work", default="_", help="작품 폴더 이름(집필시스템\\작품\\<이름>)")
     ap.add_argument("--theme")
     ap.add_argument("--episodes", type=int, default=220)
     ap.add_argument("--from", dest="start", type=int)
@@ -509,6 +589,11 @@ def main():
     a = ap.parse_args()
     work = SYS_DIR / "작품" / a.work
     work.mkdir(parents=True, exist_ok=True)
+    if a.cmd == "gpt-models":
+        import openai
+        ids = sorted(m.id for m in openai.OpenAI(api_key=load_env("OPENAI_API_KEY")).models.list())
+        print("\n".join(i for i in ids if i.startswith(("gpt", "o"))))
+        return
     if a.cmd == "cost":
         print(f"누적 비용: {Caller(work, None, dry_run=True).spent:.2f}달러")
         return
