@@ -12,3 +12,5 @@
 auth.json
 *.key
 *.pem
+.venv/
+__pycache__/

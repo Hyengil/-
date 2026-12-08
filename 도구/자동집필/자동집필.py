@@ -1,0 +1,529 @@
+# -*- coding: utf-8 -*-
+"""장편 웹소설 자동 생성 파이프라인 (Claude API).
+
+순서: plan(기획 1~7단계) -> arcs(아크별 전 회차표) -> write(1화부터 끝까지).
+단계가 끝날 때마다 '보고\\단계끝_보고.md'에 문제·결정 필요 항목만 모은다.
+작가가 '피드백.md'를 쓰면 feedback 명령으로 기획 파일에 반영한다.
+
+키: 이 폴더의 .env 파일에 ANTHROPIC_API_KEY=... 한 줄(작가가 직접 만든다).
+     전역 환경변수로 두지 않는다(Claude Code가 그 키로 과금을 바꿀 수 있어서).
+
+예:
+  python 자동집필.py plan  --work 무기고 --theme "주제 문장" --budget 30
+  python 자동집필.py arcs  --work 무기고 --episodes 220 --budget 30
+  python 자동집필.py write --work 무기고 --to 12 --budget 30
+  python 자동집필.py all   --work 무기고 --theme "..." --episodes 220 --budget 300
+  (--dry-run 을 붙이면 API를 부르지 않고 흐름만 시험한다)
+"""
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SYS_DIR = HERE.parent.parent                      # 집필시스템
+HOME = Path(os.path.expanduser("~"))
+MODEL = "claude-opus-5-5"
+# 1M 토큰당 달러 (claude-api 스킬 가격표, 2026-11-03 기준). 캐시 쓰기 5분 = 입력의 1.25배.
+PRICE = {"in": 4.00, "out": 20.00, "cache_read": 0.20, "cache_write": 5.00}
+
+PLAN_STAGES = [
+    (1, "1_주제", "주제 읽기"),
+    (2, "2_메인설정", "메인 설정"),
+    (3, "3_파생설정", "파생 설정"),
+    (4, "4_줄기", "큰 줄기"),
+    (5, "5_장치", "핵심 장치"),
+    (6, "6_인물", "인물"),
+    (7, "7_연대기", "연대기"),
+]
+
+
+class BudgetExceeded(Exception):
+    pass
+
+
+class Stopped(Exception):
+    pass
+
+
+# ----------------------------------------------------------------- 파일 도구
+def read(p):
+    p = Path(p)
+    return p.read_text(encoding="utf-8-sig") if p.exists() else ""
+
+
+def write(p, text):
+    p = Path(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text.rstrip() + "\n", encoding="utf-8")
+
+
+def strip_frontmatter(t):
+    return re.sub(r"\A---\n.*?\n---\n", "", t, flags=re.S)
+
+
+def load_key():
+    env = HERE / ".env"
+    if not env.exists():
+        return None
+    for line in read(env).splitlines():
+        if line.strip().startswith("ANTHROPIC_API_KEY="):
+            return line.split("=", 1)[1].strip().strip('"').strip("'")
+    return None
+
+
+# ----------------------------------------------------------------- 모델 호출
+class Caller:
+    def __init__(self, work_dir, budget, dry_run=False):
+        self.work = work_dir
+        self.budget = budget
+        self.dry = dry_run
+        self.log_path = work_dir / "_자동" / "비용.jsonl"
+        self.spent = self._spent_so_far()
+        if not dry_run:
+            import anthropic
+            key = load_key()
+            if not key:
+                sys.exit("키가 없습니다: 도구\\자동집필\\.env 에 ANTHROPIC_API_KEY=... 한 줄을 직접 넣어 주세요.")
+            self.client = anthropic.Anthropic(api_key=key, max_retries=4)
+
+    def _spent_so_far(self):
+        total = 0.0
+        if self.log_path.exists():
+            for line in self.log_path.read_text(encoding="utf-8").splitlines():
+                try:
+                    total += json.loads(line)["usd"]
+                except Exception:
+                    pass
+        return total
+
+    def call(self, tag, system_blocks, user_text, effort="high", max_tokens=64000, schema=None):
+        """system_blocks: [(text, cache)] 순서대로. cache=True인 블록 끝에 캐시 지점을 둔다.
+        user_text: 문자열, 또는 (캐시할 앞부분, 지시) 튜플."""
+        if isinstance(user_text, tuple):
+            ctx, instr = user_text
+            content = [{"type": "text", "text": ctx, "cache_control": {"type": "ephemeral"}},
+                       {"type": "text", "text": instr}]
+            user_text = ctx + "\n\n" + instr      # 모의 실행용
+        else:
+            content = user_text
+        if self.budget is not None and self.spent >= self.budget:
+            raise BudgetExceeded(f"예산 {self.budget}달러에 닿았습니다(지금까지 {self.spent:.2f}달러).")
+        system = []
+        for text, cache in system_blocks:
+            block = {"type": "text", "text": text}
+            if cache:
+                block["cache_control"] = {"type": "ephemeral"}
+            system.append(block)
+        output_config = {"effort": effort}
+        if schema:
+            output_config["format"] = {"type": "json_schema", "schema": schema}
+
+        if self.dry:
+            text = self._fake(tag, schema)
+            usage = {"input_tokens": 1000, "output_tokens": 500,
+                     "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+            stop = "end_turn"
+        else:
+            with self.client.beta.messages.stream(
+                model=MODEL,
+                max_tokens=max_tokens,
+                system=system,
+                messages=[{"role": "user", "content": content}],
+                output_config=output_config,
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
+            ) as stream:
+                msg = stream.get_final_message()
+            stop = msg.stop_reason
+            text = "".join(b.text for b in msg.content if b.type == "text")
+            u = msg.usage
+            usage = {"input_tokens": u.input_tokens or 0, "output_tokens": u.output_tokens or 0,
+                     "cache_read_input_tokens": getattr(u, "cache_read_input_tokens", 0) or 0,
+                     "cache_creation_input_tokens": getattr(u, "cache_creation_input_tokens", 0) or 0}
+        usd = (usage["input_tokens"] * PRICE["in"] + usage["output_tokens"] * PRICE["out"]
+               + usage["cache_read_input_tokens"] * PRICE["cache_read"]
+               + usage["cache_creation_input_tokens"] * PRICE["cache_write"]) / 1e6
+        self.spent += usd
+        rec = {"t": datetime.datetime.now().isoformat(timespec="seconds"), "tag": tag, "stop": stop,
+               "usd": round(usd, 4), "total": round(self.spent, 4), **usage}
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(f"  [{tag}] {usd:.3f}$ (누적 {self.spent:.2f}$) stop={stop}", flush=True)
+        if stop == "refusal":
+            raise Stopped(f"{tag}: 모델이 거절했습니다(대체 모델 포함). 비용.jsonl과 해당 단계 입력을 확인하세요.")
+        if stop == "max_tokens":
+            raise Stopped(f"{tag}: 출력이 max_tokens에서 잘렸습니다.")
+        if schema:
+            return json.loads(text)
+        return text
+
+    @staticmethod
+    def _fake(tag, schema):
+        if schema and "arcs" in json.dumps(schema):
+            return json.dumps({"arcs": [
+                {"번호": 1, "이름": "모의 아크1", "시작화": 1, "끝화": 3, "요약": "모의"},
+                {"번호": 2, "이름": "모의 아크2", "시작화": 4, "끝화": 6, "요약": "모의"}]}, ensure_ascii=False)
+        if schema:
+            return json.dumps({"must_fix": ["모의 지적"], "author_needed": [], "summary": "모의 요약"}, ensure_ascii=False)
+        m = re.search(r"(\d+)화", tag)
+        if tag.startswith("draft") or tag.startswith("revise"):
+            n = m.group(1) if m else "1"
+            return f"{n}화. 모의 제목\n\n" + ("모의 본문 문장이다. " * 400)
+        return f"# {tag} (모의 출력)\n\n- 문제 없음"
+
+
+# ----------------------------------------------------------------- 공용 프롬프트 조각
+def guide_text():
+    return read(SYS_DIR / "AI교육용_프롬프트_완성본.md")
+
+
+def planner_text():
+    return strip_frontmatter(read(HOME / ".claude" / "skills" / "novel-planner" / "SKILL.md"))
+
+
+def writing_rules():
+    parts = []
+    for name in ("1_문장규칙.md", "2_이야기규칙.md", "3_작가수정사례.md"):
+        parts.append(f"===== 규칙\\{name} =====\n" + read(SYS_DIR / "규칙" / name))
+    note = ("\n\n[적용 주의] 위 규칙 중 《행성 최악의 악당들을 농장으로 잡아왔다》에만 해당하는 항목"
+            "(악당 포획·농장·부려먹기 갭, 특정 인물명)은 이 작품에 적용하지 않는다. 그 자리에는 이 작품의 "
+            "'제목 장치'와 기획 파일의 규칙을 쓴다. 문장 규칙·작가 손맛·회차 끝 규칙은 그대로 쓴다.")
+    return "\n\n".join(parts) + note
+
+
+def reviewer_text():
+    return strip_frontmatter(read(HOME / ".claude" / "agents" / "novel-reviewer.md"))
+
+
+AUTHOR_PRINCIPLE = """[작가 원칙 — 반드시 지킨다]
+- 작가는 자잘한 결정에 개입하지 않는다. 작은 결정은 네가 정하고 자기 검사로 거른다.
+- 작가에게 올리는 것은 '설정 붕괴, 인과 구멍, 재미가 크게 떨어지는 지점, 작가만 정할 수 있는 큰 갈림길'뿐이다.
+- 작가가 준 주제·규칙·이름·결말은 바꾸지 않는다.
+- 다른 작품의 설정·고유명사·장면을 가져오지 않는다."""
+
+
+def plan_files(work):
+    out = []
+    for _, fname, title in PLAN_STAGES:
+        t = read(work / "기획" / f"{fname}.md")
+        if t:
+            out.append(f"===== 기획\\{fname}.md ({title}) =====\n{t}")
+    return "\n\n".join(out)
+
+
+def report(work, title, body):
+    p = work / "보고" / "단계끝_보고.md"
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    prev = read(p)
+    write(p, (prev + "\n\n" if prev else "# 단계 끝 보고 (문제·결정 필요 항목만)\n\n")
+          + f"## {title} ({stamp})\n\n{body.strip()}\n")
+
+
+# ----------------------------------------------------------------- 1. 기획
+def cmd_plan(c, work, theme):
+    state = load_state(work)
+    if theme:
+        write(work / "기획" / "0_작가주제.md", theme)
+    theme = read(work / "기획" / "0_작가주제.md")
+    if not theme:
+        sys.exit("주제가 없습니다. --theme 으로 주제 문장을 주세요.")
+    system = [(AUTHOR_PRINCIPLE + "\n\n===== 기획 스킬 =====\n" + planner_text()
+               + "\n\n===== AI교육용_프롬프트_완성본 =====\n" + guide_text(), True)]
+    issues = []
+    for n, fname, title in PLAN_STAGES:
+        if n in state.get("plan_done", []):
+            print(f"{n}단계 {title}: 이미 있음, 건너뜀")
+            continue
+        print(f"{n}단계 {title}")
+        prev = plan_files(work)
+        ask = (f"작가 주제:\n{theme}\n\n지금까지의 기획 파일:\n{prev or '(없음)'}\n\n"
+               f"기획 스킬의 {n}단계({title})를 수행해 `기획\\{fname}.md` 파일의 내용만 마크다운으로 써라. "
+               "앞 파일을 근거로 쓰고, 스킬이 요구하는 표와 자기 검사를 모두 채운다. "
+               "작가 확인 단계라도 멈추지 않는다: 스스로 정해서 진행하고, 작가만 정할 수 있는 큰 갈림길만 "
+               "파일 끝 '작가 확인' 칸에 3개 이하로 적는다. 파일 내용 외의 말은 쓰지 않는다.")
+        draft = c.call(f"plan{n}", system, ask, effort="high")
+        crit = c.call(f"plan{n}-검사", system,
+                      f"작가 주제:\n{theme}\n\n앞 기획 파일:\n{prev or '(없음)'}\n\n검사할 {n}단계 초안:\n{draft}\n\n"
+                      "이 초안에서 '문제'만 찾아라: 설정 붕괴, 들어갈 때·나올 때 같은 인과의 구멍, 앞 파일과의 모순, "
+                      "주인공 성향과 어긋남, 무난해서 재미가 떨어지는 선택(시그니처가 될 수 있는데 평범한 것을 고름), "
+                      "핵심 소재가 늦게 나옴, 스킬 자기 검사 항목 누락. 각 문제는 '- [위치] 문제 → 고칠 방향' 한 줄. "
+                      "문제가 없으면 정확히 '문제 없음'만 써라.", effort="high")
+        if crit.strip() != "문제 없음":
+            draft = c.call(f"plan{n}-수정", system,
+                           f"작가 주제:\n{theme}\n\n앞 기획 파일:\n{prev or '(없음)'}\n\n초안:\n{draft}\n\n"
+                           f"검사 결과:\n{crit}\n\n검사 결과를 모두 반영해 `기획\\{fname}.md` 전체를 다시 써라. "
+                           "파일 내용 외의 말은 쓰지 않는다.", effort="high")
+        write(work / "기획" / f"{fname}.md", draft)
+        m = re.search(r"#+\s*작가 확인[^\n]*\n(.*?)(?=\n#+\s|\Z)", draft, flags=re.S)
+        if m and m.group(1).strip() and "묻지 않는다" not in m.group(1):
+            issues.append(f"### {n}단계 {title}\n{m.group(1).strip()}")
+        state.setdefault("plan_done", []).append(n)
+        save_state(work, state)
+    if issues:
+        report(work, "기획(1~7단계) 끝", "\n\n".join(issues))
+    else:
+        report(work, "기획(1~7단계) 끝", "작가가 정할 갈림길 없음.")
+    print("기획 끝. 보고: 보고\\단계끝_보고.md")
+
+
+# ----------------------------------------------------------------- 피드백 반영
+def cmd_feedback(c, work):
+    fb = read(work / "피드백.md")
+    if not fb.strip():
+        sys.exit("피드백.md 가 비어 있습니다.")
+    system = [(AUTHOR_PRINCIPLE + "\n\n===== 기획 스킬 =====\n" + planner_text(), True)]
+    allplan = plan_files(work)
+    changed = []
+    for n, fname, title in PLAN_STAGES:
+        p = work / "기획" / f"{fname}.md"
+        if not p.exists():
+            continue
+        out = c.call(f"fb-{fname}", system,
+                     f"작가 피드백:\n{fb}\n\n전체 기획:\n{allplan}\n\n고칠 파일: 기획\\{fname}.md\n\n"
+                     "작가 피드백이 이 파일에 영향을 주면, 피드백을 반영하고 그 여파(수치, 회차, 표, 자기 검사)까지 "
+                     "맞춘 파일 전체를 다시 써라. 영향이 없으면 정확히 '변경 없음'만 써라.", effort="high")
+        if out.strip() != "변경 없음":
+            write(p, out)
+            changed.append(fname)
+            allplan = plan_files(work)
+    done = work / "피드백_반영됨" / (datetime.datetime.now().strftime("%Y%m%d_%H%M") + ".md")
+    done.parent.mkdir(parents=True, exist_ok=True)
+    (work / "피드백.md").replace(done)
+    report(work, "피드백 반영", "고친 파일: " + (", ".join(changed) or "없음"))
+    print("피드백 반영:", changed)
+
+
+# ----------------------------------------------------------------- 2. 아크 설계
+ARC_SCHEMA = {
+    "type": "object",
+    "properties": {"arcs": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"번호": {"type": "integer"}, "이름": {"type": "string"},
+                       "시작화": {"type": "integer"}, "끝화": {"type": "integer"},
+                       "요약": {"type": "string"}},
+        "required": ["번호", "이름", "시작화", "끝화", "요약"], "additionalProperties": False}}},
+    "required": ["arcs"], "additionalProperties": False}
+
+
+def cmd_arcs(c, work, episodes):
+    state = load_state(work)
+    system = [(AUTHOR_PRINCIPLE + "\n\n===== AI교육용_프롬프트_완성본 =====\n" + guide_text(), True),
+              ("===== 이 작품의 기획 =====\n" + plan_files(work), True)]
+    if "arcs" not in state:
+        res = c.call("아크목록", system,
+                     f"기획의 줄기·장치·연대기를 따라 전체를 약 {episodes}화로 나눈 아크 목록을 만들어라. "
+                     "아크는 1화부터 빈틈없이 이어지고, 마지막 아크의 끝화가 결말이다. "
+                     "아크 교대표(긴장의 종류)를 지킨다.", effort="high", max_tokens=16000, schema=ARC_SCHEMA)
+        arcs = sorted(res["arcs"], key=lambda a: a["시작화"])
+        state["arcs"] = arcs
+        state["arcs_done"] = []
+        save_state(work, state)
+        write(work / "설계" / "아크목록.md", "| 아크 | 이름 | 회차 | 요약 |\n|---|---|---|---|\n" + "\n".join(
+            f"| {a['번호']} | {a['이름']} | {a['시작화']}~{a['끝화']} | {a['요약']} |" for a in arcs))
+    issues = []
+    for a in state["arcs"]:
+        if a["번호"] in state["arcs_done"]:
+            continue
+        print(f"아크 {a['번호']} {a['이름']} ({a['시작화']}~{a['끝화']}화)")
+        prev_tables = ""
+        prev = [x for x in state["arcs"] if x["번호"] in state["arcs_done"]]
+        if prev:
+            last = prev[-1]
+            prev_tables = read(work / "설계" / f"아크{last['번호']:02d}_회차표.md")
+        fname = f"아크{a['번호']:02d}_회차표.md"
+        ask = (f"아크 목록:\n{read(work / '설계' / '아크목록.md')}\n\n직전 아크 회차표:\n{prev_tables or '(첫 아크)'}\n\n"
+               f"아크 {a['번호']} '{a['이름']}' ({a['시작화']}~{a['끝화']}화)의 회차표를 써라.\n"
+               "형식: 맨 위에 이 아크의 목표·긴장 종류·끝났을 때 달라진 것 3줄. 그다음 표\n"
+               "| 화 | 일어나는 일(장면 2~4개) | 제목 장치 | 등장 인물 | 이 화에서 새로 정할 설정 | 다음 화 이유 |\n"
+               "모든 회차를 빠짐없이 한 줄씩. 1화라면 교육용 완성본 2절 초반 배치표를 지킨다. "
+               "성장 사다리의 '한계 체험 → 선택지 소거 → 획득 사건', 시그니처 재등장 표, 연대기의 공개 시점을 회차에 박는다. "
+               "같은 패턴의 회차가 3화 넘게 이어지지 않게 한다. 마지막에 '자기 검사' 3줄. 파일 내용 외의 말은 쓰지 않는다.")
+        table = c.call(f"아크{a['번호']}", system, ask, effort="high")
+        crit = c.call(f"아크{a['번호']}-검사", system,
+                      f"직전 아크 회차표:\n{prev_tables or '(첫 아크)'}\n\n검사할 회차표:\n{table}\n\n"
+                      "문제만 찾아라: 기획·연대기와의 모순, 빠진 회차, 인과 구멍, 장치 없는 회차 3연속, 같은 패턴 반복, "
+                      "핵심 카드를 너무 일찍 씀, 주인공 우위 상실이 길어짐. '- [화] 문제 → 고칠 방향' 한 줄씩. "
+                      "없으면 정확히 '문제 없음'.", effort="medium")
+        if crit.strip() != "문제 없음":
+            table = c.call(f"아크{a['번호']}-수정", system,
+                           f"회차표:\n{table}\n\n검사 결과:\n{crit}\n\n모두 반영해 회차표 전체를 다시 써라. "
+                           "파일 내용 외의 말은 쓰지 않는다.", effort="high")
+        write(work / "설계" / fname, table)
+        state["arcs_done"].append(a["번호"])
+        save_state(work, state)
+    report(work, "아크 설계 끝", "아크 목록: 설계\\아크목록.md" + ("\n" + "\n".join(issues) if issues else ""))
+    print("아크 설계 끝.")
+
+
+# ----------------------------------------------------------------- 3. 집필
+REVIEW_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "must_fix": {"type": "array", "items": {"type": "string"}},
+        "author_needed": {"type": "array", "items": {"type": "string"}},
+        "summary": {"type": "string"}},
+    "required": ["must_fix", "author_needed", "summary"], "additionalProperties": False}
+
+
+def arc_of(state, n):
+    for a in state["arcs"]:
+        if a["시작화"] <= n <= a["끝화"]:
+            return a
+    return None
+
+
+def episode_path(work, n):
+    d = work / "원고"
+    if not d.exists():
+        return None
+    for p in sorted(d.glob("*.txt")):
+        if re.match(rf"0*{n}화", p.name):
+            return p
+    return None
+
+
+def run_lint(path):
+    lint = SYS_DIR / "도구" / "lint.ps1"
+    def go(extra):
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(lint),
+                            "-Path", str(path)] + extra, capture_output=True, timeout=180)
+        return ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", errors="replace").strip()
+    try:
+        brief = go(["-Brief"])
+        detail = go([])
+        # 같은 종류 지적이 수백 줄 반복될 수 있어 종류별 3줄까지만 넘긴다
+        seen, lines = {}, []
+        for ln in detail.splitlines():
+            k = re.sub(r"\sL\d+.*", "", ln.strip())
+            seen[k] = seen.get(k, 0) + 1
+            if seen[k] <= 3:
+                lines.append(ln[:300])
+        return brief + "\n\n[세부(종류별 3줄까지)]\n" + "\n".join(lines)[:5000]
+    except Exception as e:  # 검사 도구가 없어도 집필은 계속한다
+        return f"(검사 실패: {e})"
+
+
+def cmd_write(c, work, start, end):
+    state = load_state(work)
+    if "arcs" not in state:
+        sys.exit("아크 설계가 먼저입니다(arcs).")
+    last_ep = state["arcs"][-1]["끝화"]
+    start = start or (state.get("written", 0) + 1)
+    end = min(end or last_ep, last_ep)
+    ledger_p = work / "설정" / "장부.md"
+    summ_p = work / "설정" / "회차요약.md"
+    sys_write = [(AUTHOR_PRINCIPLE + "\n\n" + writing_rules() + "\n\n===== AI교육용_프롬프트_완성본 =====\n" + guide_text(), True),
+                 ("===== 이 작품의 기획 =====\n" + plan_files(work), True)]
+    sys_review = [("너는 냉정한 검수자다. 아래 검수 기준으로 회차를 읽고 고칠 것만 낸다.\n\n" + reviewer_text()
+                   + "\n\n" + writing_rules(), True),
+                  ("===== 이 작품의 기획 =====\n" + plan_files(work), True)]
+    author_items = []
+    for n in range(start, end + 1):
+        arc = arc_of(state, n)
+        table = read(work / "설계" / f"아크{arc['번호']:02d}_회차표.md")
+        prev_p = episode_path(work, n - 1)
+        prev_text = read(prev_p) if prev_p else "(첫 회차)"
+        ctx = (f"===== 장부(확정 사실) =====\n{read(ledger_p) or '(비어 있음)'}\n\n"
+               f"===== 지난 회차 요약 =====\n{read(summ_p) or '(없음)'}\n\n"
+               f"===== 이번 아크 회차표 =====\n{table}\n\n===== 직전 회차 전문 =====\n{prev_text}")
+        print(f"{n}화")
+        draft = c.call(f"draft{n}화", sys_write, (ctx,
+                       f"{n}화를 써라. 회차표의 {n}화 줄이 정한 사건을 쓰고, 장부와 모순되지 않게 한다. "
+                       "공백·부호 제외 3,000자를 넘긴 뒤 자연스러운 지점에서 끊는다. 회차 끝 규칙을 지킨다. "
+                       f"첫 줄은 '{n}화. 제목', 둘째 줄은 빈 줄, 그다음 본문. 원고 외의 말은 쓰지 않는다."),
+                       effort="high")
+        title = draft.strip().splitlines()[0].strip()
+        name = re.sub(r"^\d+화\.?\s*", "", title)
+        safe = re.sub(r'[\\/:*?"<>|]', "", name)[:50] or "제목 없음"
+        old = episode_path(work, n)
+        if old:                                # 같은 화를 다시 쓰는 경우: 지우지 않고 옮겨 둔다
+            keep = work / "_자동" / "이전원고" / (datetime.datetime.now().strftime("%Y%m%d_%H%M%S_") + old.name)
+            keep.parent.mkdir(parents=True, exist_ok=True)
+            old.replace(keep)
+        path = work / "원고" / f"{n:03d}화. {safe}.txt"
+        write(path, draft)
+        lint_out = run_lint(path)
+        rev = c.call(f"review{n}화", sys_review,
+                     f"{ctx}\n\n===== 검수할 {n}화 =====\n{draft}\n\n===== 자동 검사 결과 =====\n{lint_out}\n\n"
+                     "must_fix: 반드시 고칠 것(인용 + 고칠 방향, 자동 검사 E 항목 포함). "
+                     "author_needed: 규칙으로 정할 수 없어 작가만 정할 수 있는 것(대개 비어 있다). "
+                     "summary: 이 화에서 일어난 일 한 줄.", effort="medium", max_tokens=16000, schema=REVIEW_SCHEMA)
+        final = draft
+        if rev["must_fix"]:
+            final = c.call(f"revise{n}화", sys_write, (ctx,
+                           f"===== 초고 =====\n{draft}\n\n===== 고칠 것 =====\n" + "\n".join(f"- {x}" for x in rev["must_fix"])
+                           + "\n\n고칠 것을 모두 반영한 원고 전체를 다시 써라. 고칠 것과 상관없는 문장은 그대로 둔다. "
+                             "원고 외의 말은 쓰지 않는다."), effort="high")
+            write(path, final)
+        led = c.call(f"ledger{n}화", [("너는 연재 장부 관리자다. 확정된 사실만 짧게 기록한다.", False)],
+                     f"===== 현재 장부 =====\n{read(ledger_p) or '(비어 있음)'}\n\n===== {n}화 =====\n{final}\n\n"
+                     "이 화에서 새로 확정되거나 바뀐 사실만 목록으로 써라(인물 이름·관계·말투, 능력 수치, 물건·잔량, "
+                     "장소, 돈, 날짜, 떡밥의 생김·회수). 장부에 이미 있는 사실은 다시 쓰지 않는다. 바뀐 것은 "
+                     "'(변경: 이전 값 → 새 값)'으로 쓴다. 한 줄에 사실 하나, '- '로 시작. 없으면 '- 없음'.",
+                     effort="low", max_tokens=8000)
+        write(ledger_p, (read(ledger_p) or "# 장부 (회차별 확정 사실)\n") + f"\n## {n}화\n{led.strip()}\n")
+        write(summ_p, (read(summ_p) + "\n" if read(summ_p) else "") + f"- {n}화: {rev['summary']}")
+        if rev["author_needed"]:
+            author_items += [f"- {n}화: {x}" for x in rev["author_needed"]]
+        state["written"] = n
+        save_state(work, state)
+        if n == arc["끝화"]:
+            report(work, f"아크 {arc['번호']} 집필 끝 ({arc['시작화']}~{n}화)",
+                   "\n".join(author_items) or "작가가 정할 것 없음.")
+            author_items = []
+    if author_items:
+        report(work, f"집필 {start}~{end}화", "\n".join(author_items))
+    print(f"집필 끝: {start}~{end}화")
+
+
+# ----------------------------------------------------------------- 상태
+def load_state(work):
+    p = work / "_자동" / "상태.json"
+    return json.loads(read(p)) if p.exists() else {}
+
+
+def save_state(work, state):
+    write(work / "_자동" / "상태.json", json.dumps(state, ensure_ascii=False, indent=1))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["plan", "feedback", "arcs", "write", "all", "cost"])
+    ap.add_argument("--work", required=True, help="작품 폴더 이름(집필시스템\\작품\\<이름>)")
+    ap.add_argument("--theme")
+    ap.add_argument("--episodes", type=int, default=220)
+    ap.add_argument("--from", dest="start", type=int)
+    ap.add_argument("--to", dest="end", type=int)
+    ap.add_argument("--budget", type=float, help="이번 실행 포함 누적 달러 상한")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+    work = SYS_DIR / "작품" / a.work
+    work.mkdir(parents=True, exist_ok=True)
+    if a.cmd == "cost":
+        print(f"누적 비용: {Caller(work, None, dry_run=True).spent:.2f}달러")
+        return
+    c = Caller(work, a.budget, dry_run=a.dry_run)
+    try:
+        if a.cmd in ("plan", "all"):
+            cmd_plan(c, work, a.theme)
+        if a.cmd == "feedback":
+            cmd_feedback(c, work)
+        if a.cmd in ("arcs", "all"):
+            cmd_arcs(c, work, a.episodes)
+        if a.cmd in ("write", "all"):
+            cmd_write(c, work, a.start, a.end)
+    except (BudgetExceeded, Stopped) as e:
+        report(work, "중단", str(e))
+        print("중단:", e)
+        sys.exit(2)
+    print(f"누적 비용: {c.spent:.2f}달러")
+
+
+if __name__ == "__main__":
+    main()
