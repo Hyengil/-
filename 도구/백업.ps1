@@ -38,6 +38,7 @@ if (-not $Message) { $Message = "백업 " + (Get-Date -Format 'yyyy-MM-dd HH:mm'
 & $git -C $S log -1 --format="%h %s"
 if (-not $NoPush) {
     $env:GIT_TERMINAL_PROMPT = '0'
+    $ErrorActionPreference = 'Continue'
     & $git -C $S push -q 2>$null
     if ($LASTEXITCODE -eq 0) { "GitHub에 올림" }
     else { "커밋은 했지만 올리지 못함: GitHub Desktop에서 'Push origin'을 누르세요." }
