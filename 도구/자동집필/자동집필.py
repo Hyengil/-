@@ -107,7 +107,8 @@ class Caller:
         elif dry_run and os.environ.get("MOCK_GPT"):
             self.gpt, self.gpt_model = "dry", "mock-gpt"
         # GPT 단가(1M 토큰당 달러). .env의 OPENAI_PRICE_IN / OPENAI_PRICE_OUT, 없으면 0으로 두고 토큰만 기록
-        self.gpt_price = (float(load_env("OPENAI_PRICE_IN") or 0), float(load_env("OPENAI_PRICE_OUT") or 0))
+        self.gpt_price = (float(load_env("OPENAI_PRICE_IN") or 0), float(load_env("OPENAI_PRICE_OUT") or 0),
+                          float(load_env("OPENAI_PRICE_CACHED") or load_env("OPENAI_PRICE_IN") or 0))
 
     def gpt_call(self, tag, system_text, user_text, schema=None, effort="medium"):
         """GPT 한 번 부르기. 키가 없으면 None."""
@@ -121,7 +122,7 @@ class Caller:
         else:
             kw = {"model": self.gpt_model, "instructions": system_text, "input": user_text,
                   "max_output_tokens": 32000}
-            if self.gpt_model.startswith(("gpt-5", "o")):
+            if self.gpt_model.startswith(("gpt-5", "gpt-6", "o")):
                 kw["reasoning"] = {"effort": effort}
             if schema:
                 kw["text"] = {"format": {"type": "json_schema", "name": "result", "schema": schema, "strict": True}}
@@ -134,7 +135,11 @@ class Caller:
                 return None
             out = r.output_text
             uin, uout = r.usage.input_tokens or 0, r.usage.output_tokens or 0
-        usd = (uin * self.gpt_price[0] + uout * self.gpt_price[1]) / 1e6
+            det = getattr(r.usage, "input_tokens_details", None)
+            ucached = (getattr(det, "cached_tokens", 0) or 0) if det else 0
+        if self.gpt == "dry":
+            ucached = 0
+        usd = ((uin - ucached) * self.gpt_price[0] + ucached * self.gpt_price[2] + uout * self.gpt_price[1]) / 1e6
         self.spent += usd
         rec = {"t": datetime.datetime.now().isoformat(timespec="seconds"), "tag": "GPT-" + tag,
                "model": self.gpt_model, "usd": round(usd, 4), "total": round(self.spent, 4),
