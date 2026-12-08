@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$here = 'C:\Users\User\Desktop\노벨피아\집필시스템\개편시험'
+$here = 'C:\Users\User\Desktop\집필시스템\개편시험'
 $U8 = [Text.Encoding]::UTF8
 $j = [IO.File]::ReadAllText('C:\Users\User\Desktop\webnovel_studio_0.8.2\docs\통합프롬프트_2.0\prompt_2.0.ko.json', $U8) | ConvertFrom-Json
 $sb = New-Object System.Text.StringBuilder

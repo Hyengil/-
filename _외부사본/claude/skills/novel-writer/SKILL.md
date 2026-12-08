@@ -7,7 +7,7 @@ description: 노벨피아 연재작 《행성 최악의 악당들을 농장으�
 
 작가의 목표는 **큰 흐름만 던지고, 자기 검수는 최소로 하는 것**이다. 그러니 작가가 이미 지적한 것이 다시 나오면 이 시스템의 실패다.
 
-시스템 폴더: `C:\Users\User\Desktop\노벨피아\집필시스템\`
+시스템 폴더: `C:\Users\User\Desktop\집필시스템\`
 
 | 폴더 | 내용 |
 |---|---|
@@ -18,7 +18,7 @@ description: 노벨피아 연재작 《행성 최악의 악당들을 농장으�
 | `작가수정기록\` | 작가 수정본 비교 결과 |
 | `도구\` | lint.ps1, build.ps1, sync.ps1, apply_tsv.ps1, lint_patterns.tsv, names.txt |
 
-PowerShell에서는 `$S = "C:\Users\User\Desktop\노벨피아\집필시스템"`로 잡고 쓴다.
+PowerShell에서는 `$S = "C:\Users\User\Desktop\집필시스템"`로 잡고 쓴다.
 
 ### 작품 고르기
 

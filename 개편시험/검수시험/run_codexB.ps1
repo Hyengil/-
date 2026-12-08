@@ -1,5 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
-$here = 'C:\Users\User\Desktop\노벨피아\집필시스템\개편시험'
+$here = 'C:\Users\User\Desktop\집필시스템\개편시험'
 $U8 = [Text.Encoding]::UTF8
 $j = [IO.File]::ReadAllText('C:\Users\User\Desktop\webnovel_studio_0.8.2\docs\통합프롬프트_2.0\prompt_2.0.ko.json', $U8) | ConvertFrom-Json
 $sb = New-Object System.Text.StringBuilder
@@ -31,7 +31,7 @@ foreach ($m in 'review','longrun','opening') { [void]$sb.AppendLine("# 작업 �
 4. 성공작 기준 평가: 1화를 다 읽은 독자가 2화를 누를 이유, 2화→3화 이유, 3화 뒤 4화 이유를 각각 한 줄로. 그리고 10점 만점 점수(초반 흡입력, 주인공 매력, 악당 서사, 장르 약속)를 근거와 함께.
 '@)
 [void]$sb.AppendLine()
-[void]$sb.AppendLine('# 검수 패널'); [void]$sb.AppendLine([IO.File]::ReadAllText('C:\Users\User\Desktop\노벨피아\집필시스템\규칙\4_검수패널.md', $U8)); [void]$sb.AppendLine()
+[void]$sb.AppendLine('# 검수 패널'); [void]$sb.AppendLine([IO.File]::ReadAllText('C:\Users\User\Desktop\집필시스템\규칙\4_검수패널.md', $U8)); [void]$sb.AppendLine()
 [void]$sb.AppendLine('# 개편 설계 (작가 지시를 회차 카드로 바꾼 것)')
 [void]$sb.AppendLine([IO.File]::ReadAllText((Join-Path $here '설계_개편1~3화.md'), $U8))
 foreach ($f in Get-ChildItem (Join-Path $here '검수시험\원고') -Filter '개편*.txt' | Sort-Object Name) {
