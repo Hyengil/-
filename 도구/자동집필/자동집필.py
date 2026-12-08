@@ -311,7 +311,7 @@ ARC_SCHEMA = {
     "required": ["arcs"], "additionalProperties": False}
 
 
-def cmd_arcs(c, work, episodes):
+def cmd_arcs(c, work, episodes, upto=None):
     state = load_state(work)
     system = [(AUTHOR_PRINCIPLE + "\n\n===== AI교육용_프롬프트_완성본 =====\n" + guide_text(), True),
               ("===== 이 작품의 기획 =====\n" + plan_files(work), True)]
@@ -330,6 +330,8 @@ def cmd_arcs(c, work, episodes):
     for a in state["arcs"]:
         if a["번호"] in state["arcs_done"]:
             continue
+        if upto and a["시작화"] > upto:          # 시범: --to 화까지 덮는 아크만 설계
+            break
         print(f"아크 {a['번호']} {a['이름']} ({a['시작화']}~{a['끝화']}화)")
         prev_tables = ""
         prev = [x for x in state["arcs"] if x["번호"] in state["arcs_done"]]
@@ -426,6 +428,8 @@ def cmd_write(c, work, start, end):
     author_items = []
     for n in range(start, end + 1):
         arc = arc_of(state, n)
+        if arc["번호"] not in state.get("arcs_done", []):
+            raise Stopped(f"{n}화가 속한 아크 {arc['번호']}의 회차표가 아직 없습니다. arcs를 먼저 돌리세요.")
         table = read(work / "설계" / f"아크{arc['번호']:02d}_회차표.md")
         prev_p = episode_path(work, n - 1)
         prev_text = read(prev_p) if prev_p else "(첫 회차)"
@@ -515,7 +519,7 @@ def main():
         if a.cmd == "feedback":
             cmd_feedback(c, work)
         if a.cmd in ("arcs", "all"):
-            cmd_arcs(c, work, a.episodes)
+            cmd_arcs(c, work, a.episodes, a.end)
         if a.cmd in ("write", "all"):
             cmd_write(c, work, a.start, a.end)
     except (BudgetExceeded, Stopped) as e:
