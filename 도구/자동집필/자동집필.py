@@ -129,9 +129,14 @@ class Caller:
             try:
                 r = self.gpt.responses.create(**kw)
             except Exception as e:      # GPT가 실패해도 Claude 검수로 계속 간다. 실패는 보고에 남긴다
-                msg = f"GPT-{tag} 실패: {type(e).__name__}: {str(e)[:300]}"
+                low = str(e).lower()
+                if "insufficient_quota" in low or "quota" in low or "billing" in low:
+                    self.gpt = None     # 크레딧 소진: 이후로는 Claude만 검수
+                    msg = f"GPT 크레딧이 떨어져 {tag}부터 Claude만 검수합니다."
+                else:
+                    msg = f"GPT-{tag} 실패: {type(e).__name__}: {str(e)[:300]}"
                 print("  " + msg, flush=True)
-                report(self.work, "GPT 교차검수 실패", msg)
+                report(self.work, "GPT 교차검수", msg)
                 return None
             out = r.output_text
             uin, uout = r.usage.input_tokens or 0, r.usage.output_tokens or 0
@@ -204,16 +209,25 @@ class Caller:
                      "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
             stop = "end_turn"
         else:
-            with self.client.beta.messages.stream(
-                model=MODEL,
-                max_tokens=max_tokens,
-                system=system,
-                messages=[{"role": "user", "content": content}],
-                output_config=output_config,
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-            ) as stream:
-                msg = stream.get_final_message()
+            import anthropic
+            try:
+                with self.client.beta.messages.stream(
+                    model=MODEL,
+                    max_tokens=max_tokens,
+                    system=system,
+                    messages=[{"role": "user", "content": content}],
+                    output_config=output_config,
+                    betas=["server-side-fallback-2026-07-01"],
+                    fallbacks="default",
+                ) as stream:
+                    msg = stream.get_final_message()
+            except anthropic.APIStatusError as e:
+                low = str(e).lower()
+                if "credit" in low or "billing" in low:
+                    raise Stopped(f"{tag}: Claude 크레딧이 떨어졌습니다. 충전 후 같은 명령으로 이어 하면 됩니다.")
+                raise Stopped(f"{tag}: Claude API 오류 {e.status_code}: {str(e)[:300]}")
+            except anthropic.APIConnectionError as e:
+                raise Stopped(f"{tag}: 네트워크 오류로 멈춤(재시도 후). 같은 명령으로 이어 하면 됩니다: {e}")
             stop = msg.stop_reason
             text = "".join(b.text for b in msg.content if b.type == "text")
             u = msg.usage
