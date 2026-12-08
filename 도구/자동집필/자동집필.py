@@ -273,7 +273,15 @@ def writing_rules():
 
 
 def reviewer_text():
-    return strip_frontmatter(read(HOME / ".claude" / "agents" / "novel-reviewer.md"))
+    """novel-reviewer 에이전트 + 그 에이전트가 읽으라고 하는 검수패널 1·2절(비결함 목록, 결과 형식).
+    API에서는 파일을 열 수 없으므로 필요한 내용을 붙여 넣는다."""
+    rv = strip_frontmatter(read(HOME / ".claude" / "agents" / "novel-reviewer.md"))
+    panel = read(SYS_DIR / "규칙" / "4_검수패널.md")
+    m = re.search(r"^## 1\..*?(?=^## 3\.)", panel, flags=re.S | re.M)
+    note = ("[API 실행 주의] 위 지시 중 '파일을 읽어라', 'lint를 돌려라'는 할 수 없다. 필요한 규칙·기획·장부·"
+            "자동 검사 결과는 이 프롬프트에 이미 붙어 있다. 《행성》 전용 점검(악당 포획, 특정 인물·설정 파일)은 "
+            "이 작품의 기획 파일로 바꿔 읽는다.")
+    return rv + "\n\n===== 규칙\\4_검수패널.md 1·2절 =====\n" + (m.group(0) if m else "") + "\n\n" + note
 
 
 AUTHOR_PRINCIPLE = """[작가 원칙 — 반드시 지킨다]
