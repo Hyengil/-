@@ -43,12 +43,36 @@ function Get-Files {
   return $fs
 }
 
+# 작품 폴더(작품\<이름>\원고)의 파일이면 그 작품의 확정 회차와 이름표를 쓴다.
+$files = @(Get-Files)
+if ($files.Count -gt 0) {
+  $wdir = Split-Path -Parent $files[0].FullName
+  if ((Split-Path -Leaf $wdir) -eq '원고') {
+    $wroot = Split-Path -Parent $wdir
+    if ($wroot -ne $root) {
+      $locked = @{}; $names = @()
+      $wl = Join-Path $wroot '설정\확정회차.txt'
+      if (Test-Path $wl) {
+        foreach ($l in [IO.File]::ReadAllLines($wl, $U8)) {
+          $s = $l.Trim(); if ($s -eq '' -or $s.StartsWith('#')) { continue }
+          if ($s -match '^(\d+)\s*-\s*(\d+)$') { for ($i = [int]$matches[1]; $i -le [int]$matches[2]; $i++) { $locked[$i] = $true } }
+          elseif ($s -match '^\d+$') { $locked[[int]$s] = $true }
+        }
+      }
+      $wn = Join-Path $wroot '설정\names.txt'
+      if (Test-Path $wn) {
+        foreach ($l in [IO.File]::ReadAllLines($wn, $U8)) { if ($l.Trim() -ne '' -and -not $l.StartsWith('#')) { $names += $l.Trim() } }
+      }
+    }
+  }
+}
+
 $q2 = [string][char]0x201D; $q1 = [string][char]0x2019
 $sentRe = New-Object regex('[^.!?…]+[.!?…]+[' + $q2 + $q1 + ']?|[^.!?…]+$')
 $DA = [char]0xB2E4
 $allPass = $true
 
-foreach ($f in (Get-Files)) {
+foreach ($f in $files) {
   $t = [IO.File]::ReadAllText($f.FullName, $U8).Replace("`r`n", "`n")
   $lines = $t -split "`n"
   $ep = 0; if ($f.Name -match '^(\d+)') { $ep = [int]$matches[1] }

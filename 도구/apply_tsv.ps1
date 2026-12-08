@@ -7,11 +7,15 @@ $root = Split-Path -Parent $tool
 if (-not $Dir) { $Dir = Join-Path $root '원고' }
 $U8 = [Text.Encoding]::UTF8
 $locked = @{}
-foreach ($l in [IO.File]::ReadAllLines((Join-Path $root '설정\확정회차.txt'), $U8)) {
+# 작품 폴더(작품\<이름>\원고)면 그 작품의 확정 회차를 쓴다. 없으면 잠금 없음.
+$wroot = Split-Path -Parent (Resolve-Path $Dir).Path
+$lf = Join-Path $wroot '설정\확정회차.txt'
+if (-not (Test-Path $lf)) { $lf = $null }
+if ($lf) { foreach ($l in [IO.File]::ReadAllLines($lf, $U8)) {
   $s = $l.Trim(); if ($s -eq '' -or $s.StartsWith('#')) { continue }
   if ($s -match '^(\d+)\s*-\s*(\d+)$') { for ($i = [int]$matches[1]; $i -le [int]$matches[2]; $i++) { $locked[$i] = $true } }
   elseif ($s -match '^\d+$') { $locked[[int]$s] = $true }
-}
+} }
 $ok = 0; $miss = 0; $block = 0
 foreach ($l in [IO.File]::ReadAllLines($Tsv, $U8)) {
   if ($l.Trim() -eq '' -or $l.StartsWith('#')) { continue }

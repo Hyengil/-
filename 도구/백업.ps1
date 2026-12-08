@@ -14,6 +14,7 @@ if (-not $git) { $git = 'git' }
 $dst = Join-Path $S '_외부사본'
 $copies = @(
     @{ From = "$env:USERPROFILE\.claude\skills\novel-writer";  To = 'claude\skills\novel-writer' },
+    @{ From = "$env:USERPROFILE\.claude\skills\novel-planner"; To = 'claude\skills\novel-planner' },
     @{ From = "$env:USERPROFILE\.claude\agents\novel-reviewer.md"; To = 'claude\agents\novel-reviewer.md' },
     @{ From = "$env:USERPROFILE\Desktop\webnovel_studio_0.8.2\docs\통합프롬프트_2.0"; To = '통합프롬프트_2.0' },
     @{ From = "$env:USERPROFILE\Desktop\webnovel_studio_0.8.2\docs\AI교육용_프롬프트.md"; To = 'AI교육용_프롬프트.md' }

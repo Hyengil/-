@@ -2,9 +2,15 @@
 #   & sync.ps1 -Hwp "C:\Users\User\Desktop\노벨피아\84~87\84화. 내 건물 안이다.hwp"          # 비교만
 #   & sync.ps1 -Hwp "...hwp" -Apply                                                         # 원고 txt를 작가본으로 교체
 # 채팅에 붙여 준 작가 원고는 txt로 저장한 뒤 -TxtIn 으로 넘긴다.
-param([string]$Hwp, [string]$TxtIn, [switch]$Apply)
+#   다른 작품이면 -Work "작품\<이름>" (집필시스템 기준 상대 경로도 됨)
+param([string]$Hwp, [string]$TxtIn, [switch]$Apply, [string]$Work)
 $tool = Split-Path -Parent $MyInvocation.MyCommand.Path
 $root = Split-Path -Parent $tool
+if ($Work) {
+  if (-not [IO.Path]::IsPathRooted($Work)) { $Work = Join-Path $root $Work }
+  $root = $Work
+  New-Item -ItemType Directory -Force (Join-Path $root '작가수정기록'), (Join-Path $root '원고') | Out-Null
+}
 $U8 = [Text.Encoding]::UTF8
 $stamp = Get-Date -Format 'MMdd_HHmmss'
 if ($Hwp) {
