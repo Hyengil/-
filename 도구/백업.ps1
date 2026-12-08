@@ -1,15 +1,15 @@
-# 집필시스템 밖에 있는 프롬프트를 _외부사본\ 으로 복사한 뒤 커밋하고 GitHub에 올린다.
+﻿# 집필시스템 밖에 있는 프롬프트를 _외부사본\ 으로 복사한 뒤 커밋하고 GitHub에 올린다.
 # 사용: & "$S\도구\백업.ps1" [-Message "메모"] [-NoPush]
 param([string]$Message = "", [switch]$NoPush)
 
 $ErrorActionPreference = 'Stop'
 $S = Split-Path $PSScriptRoot -Parent
-$git = "$env:LOCALAPPDATA\GitHubDesktop\app-3.5.4\resources\app\git\cmd\git.exe"
-if (-not (Test-Path $git)) {
-    $found = Get-ChildItem "$env:LOCALAPPDATA\GitHubDesktop" -Recurse -Filter git.exe -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -like '*\cmd\git.exe' } | Select-Object -First 1
-    if ($found) { $git = $found.FullName } else { $git = 'git' }
-}
+# GitHub Desktop이 업데이트되면 폴더 이름(app-x.y.z)이 바뀌므로 가장 새 것을 찾는다.
+$git = Get-ChildItem "$env:LOCALAPPDATA\GitHubDesktop" -Directory -Filter 'app-*' -ErrorAction SilentlyContinue |
+    Sort-Object { [version]($_.Name -replace 'app-', '') } -Descending |
+    ForEach-Object { "$($_.FullName)\resources\app\git\cmd\git.exe" } |
+    Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $git) { $git = 'git' }
 
 $dst = Join-Path $S '_외부사본'
 $copies = @(
