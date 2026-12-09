@@ -28,6 +28,8 @@ HERE = Path(__file__).resolve().parent
 SYS_DIR = HERE.parent.parent                      # 집필시스템
 HOME = Path(os.path.expanduser("~"))
 MODEL = "claude-opus-5-5"
+# 집필 프롬프트를 바꿀 때마다 올린다. 초고검사.jsonl에 같이 적혀, 판별로 초고 품질을 비교할 수 있다.
+PROMPT_VERSION = "2026-12-09 견본+끝규칙"
 # 1M 토큰당 달러 (claude-api 스킬 가격표, 2026-11-03 기준). 캐시 쓰기 5분 = 입력의 1.25배.
 PRICE = {"in": 4.00, "out": 20.00, "cache_read": 0.20, "cache_write": 5.00}
 
@@ -109,6 +111,34 @@ class Caller:
         # GPT 단가(1M 토큰당 달러). .env의 OPENAI_PRICE_IN / OPENAI_PRICE_OUT, 없으면 0으로 두고 토큰만 기록
         self.gpt_price = (float(load_env("OPENAI_PRICE_IN") or 0), float(load_env("OPENAI_PRICE_OUT") or 0),
                           float(load_env("OPENAI_PRICE_CACHED") or load_env("OPENAI_PRICE_IN") or 0))
+        # 프롬프트 전문 덤프(모의 실행 전용): PROMPT_DUMP=<파일> 이면 실제로 보낼 프롬프트를 그대로 적는다
+        self.dump = os.environ.get("PROMPT_DUMP") if dry_run else None
+        self._dump_blocks, self._dump_tags = {}, set()
+
+    def _dump(self, model, tag, effort, max_tokens, schema, system_blocks, user_parts):
+        if not self.dump:
+            return
+        kind = re.sub(r"\d+", "N", tag)                # 같은 종류 호출은 첫 번째만
+        if kind in self._dump_tags:
+            return
+        self._dump_tags.add(kind)
+        out = [f"\n\n---\n\n## 호출: `{kind}`\n",
+               f"- 모델: {model} / effort: {effort} / max_tokens: {max_tokens} / "
+               f"출력 형식: {'JSON 스키마' if schema else '자유 텍스트'}\n"]
+        for i, (text, cache) in enumerate(system_blocks, 1):
+            key = hash(text)
+            if key in self._dump_blocks:
+                out.append(f"\n### 시스템 블록 {i}{' (캐시)' if cache else ''}: 「{self._dump_blocks[key]}」와 같음\n")
+                continue
+            label = f"{kind} 시스템 {i}"
+            self._dump_blocks[key] = label
+            out.append(f"\n### 시스템 블록 {i}{' (캐시)' if cache else ''} 「{label}」\n\n````text\n{text}\n````\n")
+        for name, text in user_parts:
+            out.append(f"\n### {name}\n\n````text\n{text}\n````\n")
+        if schema:
+            out.append(f"\n### 출력 스키마\n\n```json\n{json.dumps(schema, ensure_ascii=False, indent=1)}\n```\n")
+        with open(self.dump, "a", encoding="utf-8") as f:
+            f.write("".join(out))
 
     def gpt_call(self, tag, system_text, user_text, schema=None, effort="medium"):
         """GPT 한 번 부르기. 키가 없으면 None."""
@@ -117,6 +147,8 @@ class Caller:
         if self.budget is not None and self.spent >= self.budget:
             raise BudgetExceeded(f"예산 {self.budget}달러에 닿았습니다(지금까지 {self.spent:.2f}달러).")
         if self.gpt == "dry":
+            self._dump(self.gpt_model + " (GPT)", "GPT-" + tag, effort, 32000, schema,
+                       [(system_text, False)], [("사용자 입력", user_text)])
             out = Caller._fake(tag, schema)
             uin, uout = 1000, 500
         else:
@@ -181,7 +213,7 @@ class Caller:
                     pass
         return total
 
-    def call(self, tag, system_blocks, user_text, effort="high", max_tokens=64000, schema=None):
+    def call(self, tag, system_blocks, user_text, effort="high", max_tokens=128000, schema=None):
         """system_blocks: [(text, cache)] 순서대로. cache=True인 블록 끝에 캐시 지점을 둔다.
         user_text: 문자열, 또는 (캐시할 앞부분, 지시) 튜플."""
         if isinstance(user_text, tuple):
@@ -204,6 +236,11 @@ class Caller:
             output_config["format"] = {"type": "json_schema", "schema": schema}
 
         if self.dry:
+            if isinstance(content, list):
+                parts = [("사용자 입력 1 (캐시: 회차 맥락)", content[0]["text"]), ("사용자 입력 2 (지시)", content[1]["text"])]
+            else:
+                parts = [("사용자 입력", content)]
+            self._dump(MODEL, tag, effort, max_tokens, schema, system_blocks, parts)
             text = self._fake(tag, schema)
             usage = {"input_tokens": 1000, "output_tokens": 500,
                      "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
@@ -298,6 +335,90 @@ def reviewer_text():
     return rv + "\n\n===== 규칙\\4_검수패널.md 1·2절 =====\n" + (m.group(0) if m else "") + "\n\n" + note
 
 
+def exemplar_text():
+    """3_작가수정사례.md의 표를 '원래 → 작가' 견본으로 바꾼다. 금지 목록보다 견본을 더 잘 따르기 때문."""
+    src = read(SYS_DIR / "규칙" / "3_작가수정사례.md")
+    items = []
+    for ln in src.splitlines():
+        cells = [x.strip() for x in ln.strip().strip("|").split("|")]
+        if len(cells) != 3 or cells[0] in ("원래", "") or set(cells[0]) <= set("-"):
+            continue
+        before, after, lesson = cells
+        if after.startswith("(") or len(after) <= 3:   # 작가 문장이 아니라 설명·수치뿐인 줄
+            continue
+        items.append(f"- 원래: {before}\n  작가: {after}\n  (바꾼 방식: {lesson})")
+    head = ("[작가 수정 견본] 다른 연재작에서 작가가 AI 초고를 직접 고친 실제 사례다. 인물 이름·소재는 그 작품의 것이므로 "
+            "가져오지 않는다('관리자'는 그 작품의 1인칭 주인공이다. 이 작품 주인공의 성향은 기획을 따른다). 배울 것은 '어떻게 바꿨는가'다: 잘린 말을 끝까지 말하게, 지칭을 명사로, 판단 뒤에 근거를, "
+            "단정을 짐작으로, 요약 서술을 인물의 반응·대사로. 작가는 깎지 않고 덧붙여서 고친다.")
+    return head + "\n\n" + "\n".join(items)
+
+
+# 지시 맨 끝(쓰기 직전)에 다시 붙이는 핵심 문체 규칙. 긴 맥락 중간의 규칙보다 끝의 규칙이 잘 지켜진다.
+TAIL_CORE = [
+    "대사는 다 말한다: 주어·지칭·이유·감정 반응을 갖춘 말로. 조각 대사, 도치, '그거/그날/그 사람' 같은 모호한 지칭 금지.",
+    "서술 '~다.'가 4문장 이어지면 속생각 한 줄, '~겠지./~네./~려나.', 의문문, 대사로 끊는다. 과거형 4연속도 0.",
+    "서술 끝 비율: 과거형 30~43%, 현재형 38~54%.",
+    "급하지 않은 설명·이동·배경은 연결어미(~고, ~는데, ~자, ~더니)로 잇는다. 짧게 끊는 문장은 긴장이 높은 순간에만.",
+    "눈길 끄는 꾸밈말·비유 금지(정적이 흐른다, 공기가 얼어붙었다, 칼날 같은, 심연, 의미심장). 평범한 일상어로.",
+    "서술 공식 금지: '그게 전부였다', '~ㄹ 뿐이다', '~는 얼굴이다', 셋씩 늘어놓기, 'A. 아니, B', 대구, '~거다.' 해설.",
+    "서술자가 의미·복선·아이러니·감정을 풀어 설명하지 않는다. 그 자리를 인물의 반응·대사로 채운다.",
+    "재치 있는 받아치기, 격언형 한마디, 감성 클리셰 대사 금지. 근거와 논리로 대답한다.",
+    "주변 인물은 크게 반응하고 속을 대사로 뱉는다. 인물마다 기획에 정한 고유 어휘·말버릇을 대사에 덧붙인다.",
+    "화 끝은 다음 행동이나 대사로 끊는다(여운 한 줄·교훈·수사 의문문 금지). 첫 3줄 안에 질문이나 이상한 것 하나.",
+]
+
+GATE_HINT = {
+    "다4연속": "서술 '~다.' 4연속 → 속생각·대사·'~겠지./~네.'로 끊기",
+    "과거4연속": "과거형 4연속 → 일부를 현재형으로",
+    "과거형%": "과거형 비율 범위 밖(30~43%)",
+    "현재형%": "현재형 비율 범위 밖(38~54%)",
+    "SAME3": "같은 끝 2음절 3연속",
+    "이다": "'~이다.' 과다(10 이하)",
+    "있다": "'~있다.' 과다(10 이하)",
+    "본다": "'~본다.' 1~3회",
+    "한참": "'한참' 과다",
+    "글자수": "분량 3,000자 미달",
+}
+
+
+def draft_log_path(work):
+    return work / "_자동" / "초고검사.jsonl"
+
+
+def frequent_habits(work, top=5):
+    """이 작품 초고에서 자주 걸린 자동 검사 항목. 2화 이상에서 걸린 것만."""
+    p = draft_log_path(work)
+    if not p.exists():
+        return []
+    cnt, total = {}, 0
+    for line in read(p).splitlines():
+        try:
+            r = json.loads(line)
+        except Exception:
+            continue
+        if r.get("단계") != "초고":
+            continue
+        total += 1
+        keys = {g.split("=")[0] for g in r.get("수치미달", [])} | set(r.get("분류", {}))
+        for k in keys:
+            cnt[k] = cnt.get(k, 0) + 1
+    out = []
+    for k, v in sorted(cnt.items(), key=lambda x: -x[1])[:top]:
+        if v < 2:
+            continue
+        label = GATE_HINT.get(k, f"자동 검사 '{k}'")
+        out.append(f"{label} — 지난 초고 {total}화 중 {v}화에서 걸림")
+    return out
+
+
+def tail_rules(work):
+    t = "\n\n[쓰기 직전 다시 확인 — 문체 핵심]\n" + "\n".join(f"{i}. {x}" for i, x in enumerate(TAIL_CORE, 1))
+    hab = frequent_habits(work)
+    if hab:
+        t += "\n\n[이 작품 초고에서 자주 걸린 버릇 — 이번 화에서 특히 피한다]\n" + "\n".join(f"- {x}" for x in hab)
+    return t
+
+
 AUTHOR_PRINCIPLE = """[작가 원칙 — 반드시 지킨다]
 - 작가는 자잘한 결정에 개입하지 않는다. 작은 결정은 네가 정하고 자기 검사로 거른다.
 - 작가에게 올리는 것은 '설정 붕괴, 인과 구멍, 재미가 크게 떨어지는 지점, 작가만 정할 수 있는 큰 갈림길'뿐이다.
@@ -344,7 +465,13 @@ def cmd_plan(c, work, theme):
                "앞 파일을 근거로 쓰고, 스킬이 요구하는 표와 자기 검사를 모두 채운다. "
                "작가 확인 단계라도 멈추지 않는다: 스스로 정해서 진행하고, 작가만 정할 수 있는 큰 갈림길만 "
                "파일 끝 '작가 확인' 칸에 3개 이하로 적는다. 파일 내용 외의 말은 쓰지 않는다.")
-        draft = c.call(f"plan{n}", system, ask, effort="high")
+        draft_path = work / "_자동" / f"초안_plan{n}.md"
+        draft = read(draft_path) if draft_path.exists() else ""
+        if draft:
+            print(f"  plan{n} 초안 재사용")
+        else:
+            draft = c.call(f"plan{n}", system, ask, effort="high")
+            write(draft_path, draft)
         crit = c.cross_critique(f"plan{n}-검사", system,
                       f"작가 주제:\n{theme}\n\n앞 기획 파일:\n{prev or '(없음)'}\n\n검사할 {n}단계 초안:\n{draft}\n\n"
                       "이 초안에서 '문제'만 찾아라: 설정 붕괴, 들어갈 때·나올 때 같은 인과의 구멍, 앞 파일과의 모순, "
@@ -487,7 +614,23 @@ def episode_path(work, n):
     return None
 
 
+def lint_stats(detail):
+    """lint 출력에서 숫자만 뽑는다: 수치 미달 항목, E·W 개수, 분류별 개수."""
+    st = {"수치미달": [], "E": 0, "W": 0, "분류": {}}
+    m = re.search(r"반드시 고침\(E\) (\d+) \| 읽고 판단\(W\) (\d+)", detail)
+    if m:
+        st["E"], st["W"] = int(m.group(1)), int(m.group(2))
+    st["수치미달"] = [f"{a}={b}" for a, b in re.findall(r"X([^=\s]+)=(\d+)", detail)]
+    for ln in detail.splitlines():
+        m = re.match(r"\s*\[(E|W)\] L\d+ ([^:]+):", ln)
+        if m:
+            k = m.group(2).strip()
+            st["분류"][k] = st["분류"].get(k, 0) + 1
+    return st
+
+
 def run_lint(path):
+    """(모델에 넘길 요약, 숫자 통계)를 돌려준다."""
     lint = SYS_DIR / "도구" / "lint.ps1"
     def go(extra):
         r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(lint),
@@ -503,9 +646,21 @@ def run_lint(path):
             seen[k] = seen.get(k, 0) + 1
             if seen[k] <= 3:
                 lines.append(ln[:300])
-        return brief + "\n\n[세부(종류별 3줄까지)]\n" + "\n".join(lines)[:5000]
+        return brief + "\n\n[세부(종류별 3줄까지)]\n" + "\n".join(lines)[:5000], lint_stats(detail)
     except Exception as e:  # 검사 도구가 없어도 집필은 계속한다
-        return f"(검사 실패: {e})"
+        return f"(검사 실패: {e})", None
+
+
+def log_draft_check(work, n, stage, stats):
+    """초고와 수정 뒤의 자동 검사 숫자를 남긴다. 프롬프트를 바꿨을 때 초고가 나아졌는지 숫자로 본다."""
+    if stats is None:
+        return
+    rec = {"t": datetime.datetime.now().isoformat(timespec="seconds"), "화": n, "단계": stage,
+           "프롬프트판": PROMPT_VERSION, **stats}
+    p = draft_log_path(work)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
 def cmd_write(c, work, start, end):
@@ -517,8 +672,10 @@ def cmd_write(c, work, start, end):
     end = min(end or last_ep, last_ep)
     ledger_p = work / "설정" / "장부.md"
     summ_p = work / "설정" / "회차요약.md"
+    # 견본은 시스템 맨 끝(대화 바로 앞)에 따로 둔다: 캐시되면서도 규칙 더미 속에 묻히지 않게
     sys_write = [(AUTHOR_PRINCIPLE + "\n\n" + writing_rules() + "\n\n===== AI교육용_프롬프트_완성본 =====\n" + guide_text(), True),
-                 ("===== 이 작품의 기획 =====\n" + plan_files(work), True)]
+                 ("===== 이 작품의 기획 =====\n" + plan_files(work), True),
+                 (exemplar_text(), True)]
     sys_review = [("너는 냉정한 검수자다. 아래 검수 기준으로 회차를 읽고 고칠 것만 낸다.\n\n" + reviewer_text()
                    + "\n\n" + writing_rules(), True),
                   ("===== 이 작품의 기획 =====\n" + plan_files(work), True)]
@@ -537,7 +694,8 @@ def cmd_write(c, work, start, end):
         draft = c.call(f"draft{n}화", sys_write, (ctx,
                        f"{n}화를 써라. 회차표의 {n}화 줄이 정한 사건을 쓰고, 장부와 모순되지 않게 한다. "
                        "공백·부호 제외 3,000자를 넘긴 뒤 자연스러운 지점에서 끊는다. 회차 끝 규칙을 지킨다. "
-                       f"첫 줄은 '{n}화. 제목', 둘째 줄은 빈 줄, 그다음 본문. 원고 외의 말은 쓰지 않는다."),
+                       f"첫 줄은 '{n}화. 제목', 둘째 줄은 빈 줄, 그다음 본문. 원고 외의 말은 쓰지 않는다."
+                       + tail_rules(work)),
                        effort="high")
         title = draft.strip().splitlines()[0].strip()
         name = re.sub(r"^\d+화\.?\s*", "", title)
@@ -549,16 +707,19 @@ def cmd_write(c, work, start, end):
             old.replace(keep)
         path = work / "원고" / f"{n:03d}화. {safe}.txt"
         write(path, draft)
-        lint_out = run_lint(path)
+        lint_out, lint_st = run_lint(path)
+        log_draft_check(work, n, "초고", lint_st)
+        review_focus = "\n\n[특히 볼 것 — 집필자에게 준 문체 핵심과 같다]\n" + "\n".join(f"- {x}" for x in TAIL_CORE)
         rev = c.call(f"review{n}화", sys_review,
                      f"{ctx}\n\n===== 검수할 {n}화 =====\n{draft}\n\n===== 자동 검사 결과 =====\n{lint_out}\n\n"
                      "must_fix: 반드시 고칠 것(인용 + 고칠 방향, 자동 검사 E 항목 포함). "
                      "author_needed: 규칙으로 정할 수 없어 작가만 정할 수 있는 것(대개 비어 있다). "
-                     "summary: 이 화에서 일어난 일 한 줄.", effort="medium", max_tokens=16000, schema=REVIEW_SCHEMA)
+                     "summary: 이 화에서 일어난 일 한 줄." + review_focus,
+                     effort="medium", max_tokens=16000, schema=REVIEW_SCHEMA)
         gptrev = c.gpt_call(f"review{n}화", "\n\n".join(t for t, _ in sys_review),
                             f"{ctx}\n\n===== 검수할 {n}화 =====\n{draft}\n\n===== 자동 검사 결과 =====\n{lint_out}\n\n"
                             "must_fix: 반드시 고칠 것(인용 + 고칠 방향). author_needed: 작가만 정할 수 있는 것(대개 비어 있다). "
-                            "summary: 이 화에서 일어난 일 한 줄.", schema=REVIEW_SCHEMA)
+                            "summary: 이 화에서 일어난 일 한 줄." + review_focus, schema=REVIEW_SCHEMA)
         if gptrev:
             rev["must_fix"] = ([f"[Claude] {x}" for x in rev["must_fix"]]
                                + [f"[GPT] {x}" for x in gptrev.get("must_fix", [])])
@@ -570,8 +731,9 @@ def cmd_write(c, work, start, end):
                            + "\n\n두 검수자의 지적이 겹치면 한 번만 고치고, 서로 어긋나면 규칙과 장부에 맞는 쪽을 따른다. "
                              "규칙이 '고치지 말 것'으로 정한 것(비결함 목록)은 지적이 있어도 두지 않는다.\n"
                              "고칠 것을 모두 반영한 원고 전체를 다시 써라. 고칠 것과 상관없는 문장은 그대로 둔다. "
-                             "원고 외의 말은 쓰지 않는다."), effort="high")
+                             "원고 외의 말은 쓰지 않는다." + tail_rules(work)), effort="high")
             write(path, final)
+            log_draft_check(work, n, "수정후", run_lint(path)[1])
         led = c.call(f"ledger{n}화", [("너는 연재 장부 관리자다. 확정된 사실만 짧게 기록한다.", False)],
                      f"===== 현재 장부 =====\n{read(ledger_p) or '(비어 있음)'}\n\n===== {n}화 =====\n{final}\n\n"
                      "이 화에서 새로 확정되거나 바뀐 사실만 목록으로 써라(인물 이름·관계·말투, 능력 수치, 물건·잔량, "
@@ -614,7 +776,7 @@ def main():
     ap.add_argument("--budget", type=float, help="이번 실행 포함 누적 달러 상한")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
-    work = SYS_DIR / "작품" / a.work
+    work = Path(a.work) if Path(a.work).is_absolute() else SYS_DIR / "작품" / a.work
     work.mkdir(parents=True, exist_ok=True)
     if a.cmd == "gpt-models":
         import openai
@@ -623,6 +785,17 @@ def main():
         return
     if a.cmd == "cost":
         print(f"누적 비용: {Caller(work, None, dry_run=True).spent:.2f}달러")
+        p = draft_log_path(work)
+        if p.exists():                         # 프롬프트판별 초고 품질(자동 검사에 걸린 평균 개수)
+            agg = {}
+            for line in read(p).splitlines():
+                r = json.loads(line)
+                k = (r.get("프롬프트판", "?"), r["단계"])
+                a_ = agg.setdefault(k, [0, 0, 0, 0])
+                a_[0] += 1; a_[1] += len(r["수치미달"]); a_[2] += r["E"]; a_[3] += r["W"]
+            print("\n초고 품질 (화당 평균) | 프롬프트판 | 단계 | 화수 | 수치 미달 | E | W")
+            for (ver, st), (k_, f_, e_, w_) in agg.items():
+                print(f"  {ver} | {st} | {k_} | {f_/k_:.1f} | {e_/k_:.1f} | {w_/k_:.1f}")
         return
     c = Caller(work, a.budget, dry_run=a.dry_run)
     try:
