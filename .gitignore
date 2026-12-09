@@ -14,3 +14,6 @@ auth.json
 *.pem
 .venv/
 __pycache__/
+
+# 자동집필 실행 기록(비용·검사·수정 로그)
+작품/*/_자동/*.jsonl

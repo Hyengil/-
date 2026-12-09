@@ -29,7 +29,7 @@ SYS_DIR = HERE.parent.parent                      # 집필시스템
 HOME = Path(os.path.expanduser("~"))
 MODEL = "claude-opus-5-5"
 # 집필 프롬프트를 바꿀 때마다 올린다. 초고검사.jsonl에 같이 적혀, 판별로 초고 품질을 비교할 수 있다.
-PROMPT_VERSION = "2026-12-09c 허용범위+승인견본+장부출처"
+PROMPT_VERSION = "2026-12-09d 지적추적+장부대조+대사길이"
 # 1M 토큰당 달러 (claude-api 스킬 가격표, 2026-11-03 기준). 캐시 쓰기 5분 = 입력의 1.25배.
 PRICE = {"in": 4.00, "out": 20.00, "cache_read": 0.20, "cache_write": 5.00}
 
@@ -295,8 +295,9 @@ class Caller:
             return json.dumps({"arcs": [
                 {"번호": 1, "이름": "모의 아크1", "시작화": 1, "끝화": 3, "요약": "모의"},
                 {"번호": 2, "이름": "모의 아크2", "시작화": 4, "끝화": 6, "요약": "모의"}]}, ensure_ascii=False)
-        if schema and "edits" in schema["properties"]:
-            return json.dumps({"edits": [{"지적": 1, "원문": "모의 본문 문장이다. 모의", "교체": "모의 본문 문장이다. 고친"}]},
+        if schema and "처리" in schema["properties"]:
+            return json.dumps({"처리": [{"지적": 1, "결과": "적용", "중복대상": 0, "이유": "",
+                                         "원문": "모의 본문 문장이다. 모의", "교체": "모의 본문 문장이다. 고친"}]},
                               ensure_ascii=False)
         if schema and "사실" in schema["properties"]:
             return json.dumps({"사실": [{"대상": "모의", "내용": "모의 사실", "근거": "모의", "아는인물": "독자만",
@@ -362,7 +363,9 @@ def exemplar_text():
         items.append(f"- 원래: {before}\n  작가: {after}\n  (바꾼 방식: {lesson})")
     head = ("[작가 수정 견본] 다른 연재작에서 작가가 AI 초고를 직접 고친 실제 사례다. 인물 이름·소재는 그 작품의 것이므로 "
             "가져오지 않는다('관리자'는 그 작품의 1인칭 주인공이다. 이 작품 주인공의 성향은 기획을 따른다). 배울 것은 '어떻게 바꿨는가'다: 잘린 말을 끝까지 말하게, 지칭을 명사로, 판단 뒤에 근거를, "
-            "단정을 짐작으로, 요약 서술을 인물의 반응·대사로. 작가는 깎지 않고 덧붙여서 고친다.")
+            "단정을 짐작으로, 요약 서술을 인물의 반응·대사로. 청자가 대상이나 이유를 알 수 없어 뜻이 끊긴 대사는 "
+            "필요한 만큼 보완한다. 둘 다 무엇을 말하는지 알고 있고 짧은 말로 용건이 끝났다면 그 길이를 살린다. "
+            "“잡았어?”에 대상을 다시 붙이거나, “많긴 하네.”와 “뚫고 들어가자.” 사이에 이미 전달된 감상을 풀어 쓰지 않는다.")
     out = head + "\n\n" + "\n".join(items)
     if keep:
         out += ("\n\n[작가 승인 견본 — 공식처럼 보여도 작가가 살린 표현. 이런 것은 쓰고, 고치지 않는다]\n" + "\n".join(keep))
@@ -624,14 +627,65 @@ REVIEW_SCHEMA = {
         "author_needed": {"type": "array", "items": {"type": "string"}}},
     "required": ["must_fix", "author_needed"], "additionalProperties": False}
 
-# 수정은 원고 전체가 아니라 '원문 → 교체' 목록으로 받는다. 앱이 끼워 넣고, 지적 범위 밖은 손댈 수 없다.
+# 수정은 원고 전체가 아니라 지적마다 처리 결과로 받는다. 적용이면 '원문 → 교체'를 앱이 끼워 넣고, 지적 범위 밖은 손댈 수 없다.
 REVISE_SCHEMA = {
     "type": "object",
-    "properties": {"edits": {"type": "array", "items": {
+    "properties": {"처리": {"type": "array", "items": {
         "type": "object",
-        "properties": {"지적": {"type": "integer"}, "원문": {"type": "string"}, "교체": {"type": "string"}},
-        "required": ["지적", "원문", "교체"], "additionalProperties": False}}},
-    "required": ["edits"], "additionalProperties": False}
+        "properties": {"지적": {"type": "integer"}, "결과": {"type": "string", "enum": ["적용", "중복", "불필요"]},
+                       "중복대상": {"type": "integer"}, "이유": {"type": "string"},
+                       "원문": {"type": "string"}, "교체": {"type": "string"}},
+        "required": ["지적", "결과", "중복대상", "이유", "원문", "교체"], "additionalProperties": False}}},
+    "required": ["처리"], "additionalProperties": False}
+
+
+def resolve_fixes(text, fixes, entries, allowed, status):
+    """수정 모델의 '처리' 응답을 지적 번호별로 대조한다.
+    allowed: 이번 호출에서 처리해야 하는 번호. 그 밖의 번호에 대한 응답(이미 처리한 지적을 다시 바꾸려는 것 등)은 거절.
+    status: {번호: (결과, 설명)} 처리가 끝난 것. 이 함수가 채운다.
+    돌려주는 것: (새 작업본, {번호: 남은 이유}, [허용되지 않은 응답 설명])"""
+    problems, extra, seen = {}, [], set()
+    for e in entries:
+        k = e.get("지적")
+        if k not in allowed:
+            extra.append(f"지적 {k}: 이번에 처리할 번호가 아니어서 거절(이미 처리됐거나 없는 번호)")
+            continue
+        if k in seen:
+            extra.append(f"지적 {k}: 같은 지적에 응답이 둘 이상이라 뒤의 것은 거절")
+            continue
+        seen.add(k)
+        kind = e.get("결과")
+        if kind == "적용":
+            text, applied, rej = apply_edits(text, fixes, [e])
+            if applied:
+                status[k] = ("적용", "")
+            else:
+                problems[k] = rej[0][1]
+        elif kind == "중복":
+            t = e.get("중복대상")
+            if isinstance(t, int) and t != k and 1 <= t <= len(fixes):
+                status[k] = ("중복", f"{t}번과 같은 지적")
+            else:
+                problems[k] = f"중복 대상 번호 {t}가 잘못됐다"
+        elif kind == "불필요":
+            why = (e.get("이유") or "").strip()
+            if why:
+                status[k] = ("불필요", why)
+            else:
+                problems[k] = "수정 불필요라면서 원문을 살린 이유가 없다"
+        else:
+            problems[k] = f"알 수 없는 결과 '{kind}'"
+    for k in allowed:
+        if k not in status and k not in problems:
+            problems[k] = "미처리(응답에 없음)"
+    # 중복으로 넘긴 지적은 그 대상이 실제로 적용됐을 때만 끝난 것으로 본다
+    for k, (kind, note) in list(status.items()):
+        if kind == "중복":
+            t = int(re.match(r"\d+", note).group())
+            if status.get(t, ("",))[0] != "적용":
+                del status[k]
+                problems[k] = f"중복 대상 {t}번이 적용되지 않았다"
+    return text, problems, extra
 
 # 장부와 요약은 같은 채택본에서 한 번에 만든다
 LEDGER_SCHEMA = {
@@ -702,10 +756,49 @@ def apply_edits(text, fixes, edits):
     return text, applied, rejected
 
 
-def fixes_text(fixes):
+def fixes_text(fixes, only=None):
     return "\n".join(f"{k}. [{f.get('출처', '?')}] 인용: «{f['인용']}»\n   허용범위(이 안의 글자만 바꿀 수 있다): "
                      f"«{f.get('허용범위') or f['인용']}»\n   문제: {f['문제']}\n   방향: {f['방향']}"
-                     for k, f in enumerate(fixes, 1))
+                     for k, f in enumerate(fixes, 1) if only is None or k in only)
+
+
+# 장부: 근거가 채택본에 실제로 있는지 대조하고, 추정 표현이면 '확정'으로 두지 않는다
+HEDGE = re.compile(r"아마|것 같|거 같|듯(?:하|싶|한|이)|겠지|모양이|지도 몰|않을까|ㄹ걸|을걸|일걸|일 거|있을 거|없을 거|살아 있을 거")
+
+
+def _norm(s):
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+def check_facts(final, items):
+    """(통과 항목, 근거를 못 찾은 항목). 통과 항목 중 근거가 추정 표현이면 상태를 '짐작'으로 내린다."""
+    body, ok, bad = _norm(final), [], []
+    for x in items:
+        q = _norm(x.get("근거"))
+        if not q or q not in body:
+            bad.append(x)
+            continue
+        if x.get("상태") == "확정" and HEDGE.search(q):
+            x = dict(x, 상태="짐작", 내용="(화자의 추정) " + x["내용"])
+        ok.append(x)
+    return ok, bad
+
+
+def ledger_line(x):
+    return f"- [{x['대상']}] {x['내용']} (아는 인물: {x['아는인물']} / {x['상태']} / 근거: «{x['근거'][:80]}»)"
+
+
+def knowers(work, target, upto):
+    """장부.jsonl에서 upto화까지 target(대상)을 아는 인물 집합. '알게 됨' 기록도 합친다."""
+    p = work / "설정" / "장부.jsonl"
+    who = set()
+    if not p.exists():
+        return who
+    for line in read(p).splitlines():
+        r = json.loads(line)
+        if r["화"] <= upto and r["대상"] == target:
+            who |= {w.strip() for w in re.split(r"[,·/]|와 |과 |및 ", r["아는인물"]) if w.strip()}
+    return who
 
 
 def arc_of(state, n):
@@ -808,7 +901,8 @@ def cmd_write(c, work, start, end):
         print(f"{n}화")
         draft = c.call(f"draft{n}화", sys_write, (ctx,
                        f"{n}화를 써라. 회차표의 {n}화 줄이 정한 사건을 쓰고, 장부와 모순되지 않게 한다. "
-                       "장부의 '아는 인물'에 없는 인물은 그 사실을 아는 듯 말하지 않고, '짐작'은 사실처럼 서술하지 않으며, "
+                       "장부의 '아는 인물'(그 사실 항목과 뒤 회차의 '알게 됨' 항목을 합친 것)에 없는 인물은 그 사실을 "
+                       "아는 듯 말하지 않고, '짐작'은 사실처럼 서술하지 않으며, "
                        "'작가미결'은 이 화에서 확정하지 않는다. "
                        "공백·부호 제외 3,000자를 넘긴 뒤 자연스러운 지점에서 끊는다. 회차 끝 규칙을 지킨다. "
                        f"첫 줄은 '{n}화. 제목', 둘째 줄은 빈 줄, 그다음 본문. 원고 외의 말은 쓰지 않는다."
@@ -847,47 +941,77 @@ def cmd_write(c, work, start, end):
             author_needed += [f"[GPT] {x}" for x in gptrev.get("author_needed", [])]
         final = draft
         if fixes:
-            final, rejected = draft, []
-            for rnd in (1, 2):           # 2회차는 거절된 수정만, 1회차 반영본을 기준으로 다시 받는다
-                todo = fixes_text(fixes) if rnd == 1 else (
-                    fixes_text(fixes) + "\n\n===== 앞 수정에서 거절된 것 (다시 낼 것) =====\n" + "\n".join(
-                        f"- 지적 {e.get('지적')}: 원문 «{e.get('원문', '')[:200]}» → 거절 이유: {why}" for e, why in rejected))
+            final, status, pending, extra_all = draft, {}, {k: "" for k in range(1, len(fixes) + 1)}, []
+            for rnd in (1, 2):           # 2회차는 남은 번호만, 1회차 반영본을 기준으로 다시 받는다
+                allowed = set(pending)
+                todo = fixes_text(fixes, allowed)
+                if rnd == 2:
+                    todo += "\n\n===== 앞 처리에서 남은 이유 =====\n" + "\n".join(
+                        f"- 지적 {k}: {why}" for k, why in sorted(pending.items()))
                 out = c.call(f"revise{n}화" + ("" if rnd == 1 else "-재"), sys_write, (ctx,
-                             f"===== 현재 작업본 =====\n{final}\n\n===== 고칠 것 (번호) =====\n{todo}\n\n"
-                             "고칠 것마다 '원문 → 교체'를 낸다. 원고 전체를 다시 쓰지 않는다.\n"
-                             "- 지적: 위 번호.\n"
-                             "- 원문: 현재 작업본에서 글자·띄어쓰기·줄바꿈까지 그대로 복사한 연속 구간. 작업본에서 정확히 한 곳과만 "
-                             "일치해야 한다. 원문과 교체를 비교해 실제로 바뀌는 글자는 그 지적의 허용범위 안에만 있어야 한다"
-                             "(앱이 글자 단위로 대조해 밖이면 거절한다).\n"
-                             "- 교체: 그 구간을 대신할 글. 지적과 상관없는 말·대사·사건은 원문 그대로 남긴다.\n"
-                             "두 검수자의 지적이 겹치면 한 번만 고친다. 서로 어긋나면 규칙과 장부에 맞는 쪽을 따른다. "
-                             "비결함 목록에 있는 것이나 규칙상 고칠 필요가 없는 지적은 edits에 넣지 않는다."
+                             f"===== 현재 작업본 =====\n{final}\n\n===== 처리할 지적 (번호) =====\n{todo}\n\n"
+                             "위 번호마다 빠짐없이 '처리' 항목을 하나씩 낸다(위에 없는 번호는 내지 않는다). 원고 전체를 다시 쓰지 않는다.\n"
+                             "- 결과 '적용': 원문과 교체를 채운다. 원문은 현재 작업본에서 글자·띄어쓰기·줄바꿈까지 그대로 복사한 "
+                             "연속 구간이고 작업본에서 정확히 한 곳과만 일치해야 한다. 원문과 교체를 비교해 실제로 바뀌는 글자는 "
+                             "그 지적의 허용범위 안에만 있어야 한다(앱이 글자 단위로 대조해 밖이면 거절한다). 지적과 상관없는 말·대사·"
+                             "사건은 원문 그대로 남긴다.\n"
+                             "- 결과 '중복': 다른 지적과 같은 것을 가리킬 때. 중복대상에 실제로 적용한 번호를 적는다.\n"
+                             "- 결과 '불필요': 비결함 목록·작가 승인 견본·규칙에 비추어 원문을 살려야 할 때. 이유에 그 근거를 적는다.\n"
+                             "- 쓰지 않는 칸은 빈 문자열, 중복대상은 0.\n"
+                             "두 검수자의 지적이 서로 어긋나면 규칙과 장부에 맞는 쪽을 적용하고 다른 쪽은 '불필요'로 이유를 적는다."
                              + tail_rules(work)), effort="high", max_tokens=32000, schema=REVISE_SCHEMA)
-                final, applied, rejected = apply_edits(final, fixes, out.get("edits", []))
-                print(f"  수정 {rnd}회차: 적용 {len(applied)} / 거절 {len(rejected)}", flush=True)
-                if not rejected:
+                final, pending, extra = resolve_fixes(final, fixes, out.get("처리", []), allowed, status)
+                extra_all += extra
+                print(f"  수정 {rnd}회차: 처리 {len(allowed) - len(pending)} / 남음 {len(pending)}"
+                      + (f" / 허용 안 된 응답 {len(extra)}" if extra else ""), flush=True)
+                if not pending:
                     break
-            if rejected:
-                report(work, f"{n}화 수정 거절", "\n".join(
-                    f"- 지적 {e.get('지적')}: «{e.get('원문', '')[:120]}» → {why}" for e, why in rejected))
+            with (work / "_자동" / "수정기록.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"화": n, "지적수": len(fixes),
+                                    "처리": {str(k): v[0] for k, v in sorted(status.items())},
+                                    "남음": {str(k): v for k, v in sorted(pending.items())}}, ensure_ascii=False) + "\n")
+            if pending or extra_all:
+                report(work, f"{n}화 수정 미완", "\n".join(
+                    [f"- 지적 {k} [{fixes[k - 1].get('출처')}] «{fixes[k - 1]['인용'][:80]}» → {why}"
+                     for k, why in sorted(pending.items())] + [f"- {x}" for x in extra_all]))
             if final != draft:
                 write(path, final)
             log_draft_check(work, n, "수정후", run_lint(path)[1])
-        led = c.call(f"ledger{n}화", [("너는 연재 장부 관리자다. 확정된 사실만 짧게 기록한다.", False)],
+        led_sys = [("너는 연재 장부 관리자다. 원고에 드러난 사실만 짧게 기록한다.", False)]
+        led_rules = ("- 대상: 인물·물건·장소·세력 이름. 이미 장부에 있는 사실의 전달이면 그 사실의 대상 이름을 그대로 쓴다.\n"
+                     "- 내용: 바뀐 것은 '이전 값 → 새 값'으로(이전 상태가 이 화까지 유효했다는 뜻이 된다).\n"
+                     "- 근거: 이 화 원고에서 그 사실이 드러난 구절을 글자 그대로 복사한다(앱이 원고와 대조해 없으면 버린다).\n"
+                     "- 아는인물: 작중에서 이 사실을 직접 보거나 들은 인물(독자만 아는 서술이면 '독자만').\n"
+                     "- 상태: 확정 / 짐작(인물의 추정·거짓말·소문. '아마 ~일 거야' 같은 말은 확정이 아니다) / "
+                     "작가미결(원고가 정하지 않고 넘긴 것).\n")
+        led = c.call(f"ledger{n}화", led_sys,
                      f"===== 현재 장부 =====\n{read(ledger_p) or '(비어 있음)'}\n\n===== {n}화 (채택본) =====\n{final}\n\n"
                      "사실: 이 화에서 새로 확정되거나 바뀐 것만(인물 이름·관계·소속·부상·말투, 능력 수치, 물건·잔량, "
                      "장소, 돈, 날짜, 떡밥의 생김·회수). 장부에 이미 있는 것은 다시 쓰지 않는다. 한 항목에 하나.\n"
-                     "- 대상: 인물·물건·장소·세력 이름.\n"
-                     "- 내용: 바뀐 것은 '이전 값 → 새 값'으로(이전 상태가 이 화까지 유효했다는 뜻이 된다).\n"
-                     "- 근거: 이 화 원고에서 그 사실이 드러난 구절을 글자 그대로 짧게.\n"
-                     "- 아는인물: 작중에서 이 사실을 직접 보거나 들은 인물(독자만 아는 서술이면 '독자만').\n"
-                     "- 상태: 확정 / 짐작(인물의 추정·거짓말·소문) / 작가미결(원고가 정하지 않고 넘긴 것).\n"
-                     "요약: 이 화에서 일어난 일 한 줄.",
+                     "단, 이미 장부에 있는 사실이라도 이 화에서 새 인물이 직접 보거나 전해 들었으면 그것도 이 화의 변화로 "
+                     "적는다: 내용='○○가 알게 됨(직접 봄 / △△에게 들음): 사실', 아는인물=새로 안 인물.\n"
+                     + led_rules + "요약: 이 화에서 일어난 일 한 줄.",
                      effort="low", max_tokens=8000, schema=LEDGER_SCHEMA)
-        facts = "\n".join(
-            f"- [{x['대상']}] {x['내용']} (아는 인물: {x['아는인물']} / {x['상태']} / 근거: «{x['근거'][:80]}»)"
-            for x in led["사실"]) or "- 없음"
+        ok_facts, bad = check_facts(final, led["사실"])
+        if bad:                                # 근거를 원고에서 못 찾은 항목만 다시 뽑는다
+            again = c.call(f"ledger{n}화-재", led_sys,
+                           f"===== {n}화 (채택본) =====\n{final}\n\n===== 근거를 원고에서 찾지 못한 항목 =====\n"
+                           + "\n".join(ledger_line(x) for x in bad)
+                           + "\n\n이 항목들만 다시 낸다. 근거는 위 원고에서 글자 그대로 복사한다. 원고에서 근거를 찾을 수 "
+                             "없는 항목은 내지 않는다.\n" + led_rules + "요약: 빈 문자열.",
+                           effort="low", max_tokens=8000, schema=LEDGER_SCHEMA)
+            ok2, bad = check_facts(final, again["사실"])
+            ok_facts += ok2
+        if bad:                                # 그래도 못 찾으면 확정 장부에 넣지 않고 보류
+            hold = work / "설정" / "장부_보류.md"
+            write(hold, (read(hold) or "# 장부 보류 (근거를 원고에서 확인하지 못함, 집필 입력에 안 들어감)\n")
+                  + f"\n## {n}화\n" + "\n".join(ledger_line(x) for x in bad) + "\n")
+            report(work, f"{n}화 장부 보류", f"근거를 원고에서 찾지 못한 {len(bad)}항목을 설정\\장부_보류.md로 뺐습니다.")
+        facts = "\n".join(ledger_line(x) for x in ok_facts) or "- 없음"
         write(ledger_p, (read(ledger_p) or "# 장부 (회차별 확정 사실)\n") + f"\n## {n}화\n{facts}\n")
+        with (work / "설정" / "장부.jsonl").open("a", encoding="utf-8") as f:
+            for x in ok_facts:
+                f.write(json.dumps({"화": n, **x}, ensure_ascii=False) + "\n")
         write(summ_p, (read(summ_p) + "\n" if read(summ_p) else "") + f"- {n}화: {led['요약']}")
         if author_needed:
             author_items += [f"- {n}화: {x}" for x in author_needed]
