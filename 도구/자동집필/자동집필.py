@@ -29,7 +29,7 @@ SYS_DIR = HERE.parent.parent                      # 집필시스템
 HOME = Path(os.path.expanduser("~"))
 MODEL = "claude-opus-5-5"
 # 집필 프롬프트를 바꿀 때마다 올린다. 초고검사.jsonl에 같이 적혀, 판별로 초고 품질을 비교할 수 있다.
-PROMPT_VERSION = "2026-12-09 견본+끝규칙"
+PROMPT_VERSION = "2026-12-09b 부분교체+끝규칙조정"
 # 1M 토큰당 달러 (claude-api 스킬 가격표, 2026-11-03 기준). 캐시 쓰기 5분 = 입력의 1.25배.
 PRICE = {"in": 4.00, "out": 20.00, "cache_read": 0.20, "cache_write": 5.00}
 
@@ -295,8 +295,14 @@ class Caller:
             return json.dumps({"arcs": [
                 {"번호": 1, "이름": "모의 아크1", "시작화": 1, "끝화": 3, "요약": "모의"},
                 {"번호": 2, "이름": "모의 아크2", "시작화": 4, "끝화": 6, "요약": "모의"}]}, ensure_ascii=False)
+        if schema and "edits" in schema["properties"]:
+            return json.dumps({"edits": [{"지적": 1, "원문": "모의 본문 문장이다. 모의", "교체": "모의 본문 문장이다. 고친"}]},
+                              ensure_ascii=False)
+        if schema and "사실" in schema["properties"]:
+            return json.dumps({"사실": ["모의 사실"], "요약": "모의 요약"}, ensure_ascii=False)
         if schema:
-            return json.dumps({"must_fix": ["모의 지적"], "author_needed": [], "summary": "모의 요약"}, ensure_ascii=False)
+            return json.dumps({"must_fix": [{"인용": "모의 본문 문장이다.", "문제": "모의", "방향": "모의"}],
+                               "author_needed": []}, ensure_ascii=False)
         m = re.search(r"(\d+)화", tag)
         if tag.startswith("draft") or tag.startswith("revise"):
             n = m.group(1) if m else "1"
@@ -355,15 +361,21 @@ def exemplar_text():
 
 # 지시 맨 끝(쓰기 직전)에 다시 붙이는 핵심 문체 규칙. 긴 맥락 중간의 규칙보다 끝의 규칙이 잘 지켜진다.
 TAIL_CORE = [
-    "대사는 다 말한다: 주어·지칭·이유·감정 반응을 갖춘 말로. 조각 대사, 도치, '그거/그날/그 사람' 같은 모호한 지칭 금지.",
+    "대사는 뜻을 끝까지 말한다: 청자가 모르거나 장면에 처음 나오는 것은 지칭·이유·감정 반응을 갖춘 말로. 조각 대사, "
+    "도치, '그거/그날/그 사람' 같은 모호한 지칭 금지. 단, 둘 다 아는 것을 짧게 묻고 받는 말('잡았어?')은 그대로 둔다.",
+    "같은 장면에서 이미 한 감상·품평을 어미만 바꿔 되풀이하지 않는다('많긴 하네.' 뒤에 '빠르긴 하네.'). "
+    "감상 뒤에 오는 지시·행동('뚫고 들어가자.')은 반복이 아니다.",
+    "동작의 주체와 동사를 맞춘다: '주인 눈이 발치로 내려갔다' → '주인이 제 발을 내려다봤다'. 번역투 금지.",
     "서술 '~다.'가 4문장 이어지면 속생각 한 줄, '~겠지./~네./~려나.', 의문문, 대사로 끊는다. 과거형 4연속도 0.",
     "서술 끝 비율: 과거형 30~43%, 현재형 38~54%.",
     "급하지 않은 설명·이동·배경은 연결어미(~고, ~는데, ~자, ~더니)로 잇는다. 짧게 끊는 문장은 긴장이 높은 순간에만.",
     "눈길 끄는 꾸밈말·비유 금지(정적이 흐른다, 공기가 얼어붙었다, 칼날 같은, 심연, 의미심장). 평범한 일상어로.",
     "서술 공식 금지: '그게 전부였다', '~ㄹ 뿐이다', '~는 얼굴이다', 셋씩 늘어놓기, 'A. 아니, B', 대구, '~거다.' 해설.",
     "서술자가 의미·복선·아이러니·감정을 풀어 설명하지 않는다. 그 자리를 인물의 반응·대사로 채운다.",
-    "재치 있는 받아치기, 격언형 한마디, 감성 클리셰 대사 금지. 근거와 논리로 대답한다.",
-    "주변 인물은 크게 반응하고 속을 대사로 뱉는다. 인물마다 기획에 정한 고유 어휘·말버릇을 대사에 덧붙인다.",
+    "격언형 한마디, 감성 클리셰 대사, 논리가 안 맞는 말장난 받아치기 금지. 근거와 논리로 대답한다. "
+    "인물다운 핀잔·장르식 과장은 그 한마디가 관계를 보여 주면 둔다.",
+    "주요 주변 인물은 크게 반응하고 속을 대사로 뱉으며, 기획에 정한 고유 어휘·말버릇이 묻어난다. 같은 인물도 "
+    "상대·관계·용건에 따라 말이 달라진다. 단역은 평범해도 된다.",
     "화 끝은 다음 행동이나 대사로 끊는다(여운 한 줄·교훈·수사 의문문 금지). 첫 3줄 안에 질문이나 이상한 것 하나.",
 ]
 
@@ -396,7 +408,7 @@ def frequent_habits(work, top=5):
             r = json.loads(line)
         except Exception:
             continue
-        if r.get("단계") != "초고":
+        if r.get("단계") != "초고" or r.get("검사") == "미실행":
             continue
         total += 1
         keys = {g.split("=")[0] for g in r.get("수치미달", [])} | set(r.get("분류", {}))
@@ -591,10 +603,75 @@ def cmd_arcs(c, work, episodes, upto=None):
 REVIEW_SCHEMA = {
     "type": "object",
     "properties": {
-        "must_fix": {"type": "array", "items": {"type": "string"}},
-        "author_needed": {"type": "array", "items": {"type": "string"}},
-        "summary": {"type": "string"}},
-    "required": ["must_fix", "author_needed", "summary"], "additionalProperties": False}
+        "must_fix": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"인용": {"type": "string"}, "문제": {"type": "string"}, "방향": {"type": "string"}},
+            "required": ["인용", "문제", "방향"], "additionalProperties": False}},
+        "author_needed": {"type": "array", "items": {"type": "string"}}},
+    "required": ["must_fix", "author_needed"], "additionalProperties": False}
+
+# 수정은 원고 전체가 아니라 '원문 → 교체' 목록으로 받는다. 앱이 끼워 넣고, 지적 범위 밖은 손댈 수 없다.
+REVISE_SCHEMA = {
+    "type": "object",
+    "properties": {"edits": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"지적": {"type": "integer"}, "원문": {"type": "string"}, "교체": {"type": "string"}},
+        "required": ["지적", "원문", "교체"], "additionalProperties": False}}},
+    "required": ["edits"], "additionalProperties": False}
+
+# 장부와 요약은 같은 채택본에서 한 번에 만든다
+LEDGER_SCHEMA = {
+    "type": "object",
+    "properties": {"사실": {"type": "array", "items": {"type": "string"}}, "요약": {"type": "string"}},
+    "required": ["사실", "요약"], "additionalProperties": False}
+
+
+def apply_edits(text, fixes, edits):
+    """edits를 순서대로 작업본에 끼워 넣는다. 받아들이는 조건:
+    - 지적 번호가 있는 지적을 가리킨다
+    - 원문이 현재 작업본에서 정확히 한 곳과 일치한다
+    - 그 자리가 해당 지적의 인용 위치와 겹친다(지적 범위 밖 문장은 바꿀 수 없다)
+    돌려주는 것: (새 작업본, 적용 목록, 거절 목록[(edit, 이유)])"""
+    applied, rejected = [], []
+    for e in edits:
+        i, src, dst = e.get("지적"), e.get("원문", ""), e.get("교체", "")
+        if not isinstance(i, int) or not (1 <= i <= len(fixes)):
+            rejected.append((e, f"지적 번호 {i}가 없다"))
+            continue
+        if not src:
+            rejected.append((e, "원문이 비었다"))
+            continue
+        cnt = text.count(src)
+        if cnt != 1:
+            rejected.append((e, f"원문이 작업본 {cnt}곳과 일치한다(정확히 1곳이어야 한다)"))
+            continue
+        s = text.find(src)
+        t_end = s + len(src)
+        quote = fixes[i - 1]["인용"].strip()
+        hits, p = [], text.find(quote) if quote else -1
+        while p != -1:
+            hits.append((p, p + len(quote)))
+            p = text.find(quote, p + 1)
+        if not hits:
+            rejected.append((e, "지적의 인용을 현재 작업본에서 찾을 수 없다"))
+            continue
+        if not any(a < t_end and s < b for a, b in hits):
+            rejected.append((e, "원문이 지적한 인용 위치와 겹치지 않는다(지적 범위 밖 수정)"))
+            continue
+        # 인용이 든 줄(단락) 밖으로 번지면 안 된다. 여러 단락을 바꿔야 하는 지적은 검수자가 그 단락들을 통째로 인용한다
+        def region(a, b):
+            return text.rfind("\n", 0, a) + 1, (text.find("\n", b) if text.find("\n", b) != -1 else len(text))
+        if not any(region(a, b)[0] <= s and t_end <= region(a, b)[1] for a, b in hits if a < t_end and s < b):
+            rejected.append((e, "원문이 인용이 든 단락 밖까지 번진다(다른 대사·문장까지 바꾸려 함)"))
+            continue
+        text = text[:s] + dst + text[t_end:]
+        applied.append(e)
+    return text, applied, rejected
+
+
+def fixes_text(fixes):
+    return "\n".join(f"{k}. [{f.get('출처', '?')}] 인용: «{f['인용']}»\n   문제: {f['문제']}\n   방향: {f['방향']}"
+                     for k, f in enumerate(fixes, 1))
 
 
 def arc_of(state, n):
@@ -653,10 +730,14 @@ def run_lint(path):
 
 def log_draft_check(work, n, stage, stats):
     """초고와 수정 뒤의 자동 검사 숫자를 남긴다. 프롬프트를 바꿨을 때 초고가 나아졌는지 숫자로 본다."""
-    if stats is None:
-        return
     rec = {"t": datetime.datetime.now().isoformat(timespec="seconds"), "화": n, "단계": stage,
-           "프롬프트판": PROMPT_VERSION, **stats}
+           "프롬프트판": PROMPT_VERSION}
+    if stats is None:                          # 검사 미실행은 통과와 구별해 남긴다
+        rec["검사"] = "미실행"
+        report(work, f"{n}화 자동 검사 미실행", f"{stage} 원고의 lint가 돌지 않았습니다. 통과로 보지 않습니다.")
+    else:
+        rec.update(stats)
+        rec["검사"] = "통과" if not stats["수치미달"] and stats["E"] == 0 else "고칠 것 있음"
     p = draft_log_path(work)
     p.parent.mkdir(parents=True, exist_ok=True)
     with p.open("a", encoding="utf-8") as f:
@@ -710,40 +791,62 @@ def cmd_write(c, work, start, end):
         lint_out, lint_st = run_lint(path)
         log_draft_check(work, n, "초고", lint_st)
         review_focus = "\n\n[특히 볼 것 — 집필자에게 준 문체 핵심과 같다]\n" + "\n".join(f"- {x}" for x in TAIL_CORE)
-        rev = c.call(f"review{n}화", sys_review,
-                     f"{ctx}\n\n===== 검수할 {n}화 =====\n{draft}\n\n===== 자동 검사 결과 =====\n{lint_out}\n\n"
-                     "must_fix: 반드시 고칠 것(인용 + 고칠 방향, 자동 검사 E 항목 포함). "
-                     "author_needed: 규칙으로 정할 수 없어 작가만 정할 수 있는 것(대개 비어 있다). "
-                     "summary: 이 화에서 일어난 일 한 줄." + review_focus,
-                     effort="medium", max_tokens=16000, schema=REVIEW_SCHEMA)
-        gptrev = c.gpt_call(f"review{n}화", "\n\n".join(t for t, _ in sys_review),
-                            f"{ctx}\n\n===== 검수할 {n}화 =====\n{draft}\n\n===== 자동 검사 결과 =====\n{lint_out}\n\n"
-                            "must_fix: 반드시 고칠 것(인용 + 고칠 방향). author_needed: 작가만 정할 수 있는 것(대개 비어 있다). "
-                            "summary: 이 화에서 일어난 일 한 줄." + review_focus, schema=REVIEW_SCHEMA)
+        review_ask = (f"{ctx}\n\n===== 검수할 {n}화 =====\n{draft}\n\n===== 자동 검사 결과 =====\n{lint_out}\n\n"
+                      "must_fix: 반드시 고칠 것. 자동 검사 E 항목 포함. 항목마다\n"
+                      "- 인용: 검수할 원고에서 문제가 있는 부분을 글자 그대로 복사한다. 문장 오류면 그 어절·문장, "
+                      "사건 오류면 바꿔야 할 단락 전체(수정은 인용이 든 단락 안에서만 허용된다). 원고에 없는 글을 쓰지 않는다.\n"
+                      "- 문제: 왜 고쳐야 하는지(어긴 규칙·장부 사실).\n"
+                      "- 방향: 무엇을 어떻게 바꾸고 무엇은 그대로 둘지.\n"
+                      "author_needed: 규칙·기획으로 정할 수 없어 작가만 정할 수 있는 것(대개 비어 있다). "
+                      "규칙으로 정할 수 있는 것은 must_fix에 넣는다." + review_focus)
+        rev = c.call(f"review{n}화", sys_review, review_ask, effort="medium", max_tokens=16000, schema=REVIEW_SCHEMA)
+        fixes = [dict(f, 출처="Claude") for f in rev["must_fix"]]
+        author_needed = list(rev["author_needed"])
+        gptrev = c.gpt_call(f"review{n}화", "\n\n".join(t for t, _ in sys_review), review_ask, schema=REVIEW_SCHEMA)
         if gptrev:
-            rev["must_fix"] = ([f"[Claude] {x}" for x in rev["must_fix"]]
-                               + [f"[GPT] {x}" for x in gptrev.get("must_fix", [])])
-            rev["author_needed"] += [f"[GPT] {x}" for x in gptrev.get("author_needed", [])]
+            fixes += [dict(f, 출처="GPT") for f in gptrev.get("must_fix", [])]
+            author_needed += [f"[GPT] {x}" for x in gptrev.get("author_needed", [])]
         final = draft
-        if rev["must_fix"]:
-            final = c.call(f"revise{n}화", sys_write, (ctx,
-                           f"===== 초고 =====\n{draft}\n\n===== 고칠 것 =====\n" + "\n".join(f"- {x}" for x in rev["must_fix"])
-                           + "\n\n두 검수자의 지적이 겹치면 한 번만 고치고, 서로 어긋나면 규칙과 장부에 맞는 쪽을 따른다. "
-                             "규칙이 '고치지 말 것'으로 정한 것(비결함 목록)은 지적이 있어도 두지 않는다.\n"
-                             "고칠 것을 모두 반영한 원고 전체를 다시 써라. 고칠 것과 상관없는 문장은 그대로 둔다. "
-                             "원고 외의 말은 쓰지 않는다." + tail_rules(work)), effort="high")
-            write(path, final)
+        if fixes:
+            final, rejected = draft, []
+            for rnd in (1, 2):           # 2회차는 거절된 수정만, 1회차 반영본을 기준으로 다시 받는다
+                todo = fixes_text(fixes) if rnd == 1 else (
+                    fixes_text(fixes) + "\n\n===== 앞 수정에서 거절된 것 (다시 낼 것) =====\n" + "\n".join(
+                        f"- 지적 {e.get('지적')}: 원문 «{e.get('원문', '')[:200]}» → 거절 이유: {why}" for e, why in rejected))
+                out = c.call(f"revise{n}화" + ("" if rnd == 1 else "-재"), sys_write, (ctx,
+                             f"===== 현재 작업본 =====\n{final}\n\n===== 고칠 것 (번호) =====\n{todo}\n\n"
+                             "고칠 것마다 '원문 → 교체'를 낸다. 원고 전체를 다시 쓰지 않는다.\n"
+                             "- 지적: 위 번호.\n"
+                             "- 원문: 현재 작업본에서 글자·띄어쓰기·줄바꿈까지 그대로 복사한 연속 구간. 작업본에서 정확히 한 곳과만 "
+                             "일치해야 하고, 그 지적의 인용 부분과 겹치며, 인용이 든 단락 밖으로 번지면 안 된다(앱이 거절한다). "
+                             "가장 작은 단위로 잡는다(문장 오류면 어절·문장).\n"
+                             "- 교체: 그 구간을 대신할 글. 지적과 상관없는 말·대사·사건은 원문 그대로 남긴다.\n"
+                             "두 검수자의 지적이 겹치면 한 번만 고친다. 서로 어긋나면 규칙과 장부에 맞는 쪽을 따른다. "
+                             "비결함 목록에 있는 것이나 규칙상 고칠 필요가 없는 지적은 edits에 넣지 않는다."
+                             + tail_rules(work)), effort="high", max_tokens=32000, schema=REVISE_SCHEMA)
+                final, applied, rejected = apply_edits(final, fixes, out.get("edits", []))
+                print(f"  수정 {rnd}회차: 적용 {len(applied)} / 거절 {len(rejected)}", flush=True)
+                if not rejected:
+                    break
+            if rejected:
+                report(work, f"{n}화 수정 거절", "\n".join(
+                    f"- 지적 {e.get('지적')}: «{e.get('원문', '')[:120]}» → {why}" for e, why in rejected))
+            if final != draft:
+                write(path, final)
             log_draft_check(work, n, "수정후", run_lint(path)[1])
         led = c.call(f"ledger{n}화", [("너는 연재 장부 관리자다. 확정된 사실만 짧게 기록한다.", False)],
-                     f"===== 현재 장부 =====\n{read(ledger_p) or '(비어 있음)'}\n\n===== {n}화 =====\n{final}\n\n"
-                     "이 화에서 새로 확정되거나 바뀐 사실만 목록으로 써라(인물 이름·관계·말투, 능력 수치, 물건·잔량, "
+                     f"===== 현재 장부 =====\n{read(ledger_p) or '(비어 있음)'}\n\n===== {n}화 (채택본) =====\n{final}\n\n"
+                     "사실: 이 화에서 새로 확정되거나 바뀐 사실만(인물 이름·관계·말투, 능력 수치, 물건·잔량, "
                      "장소, 돈, 날짜, 떡밥의 생김·회수). 장부에 이미 있는 사실은 다시 쓰지 않는다. 바뀐 것은 "
-                     "'(변경: 이전 값 → 새 값)'으로 쓴다. 한 줄에 사실 하나, '- '로 시작. 없으면 '- 없음'.",
-                     effort="low", max_tokens=8000)
-        write(ledger_p, (read(ledger_p) or "# 장부 (회차별 확정 사실)\n") + f"\n## {n}화\n{led.strip()}\n")
-        write(summ_p, (read(summ_p) + "\n" if read(summ_p) else "") + f"- {n}화: {rev['summary']}")
-        if rev["author_needed"]:
-            author_items += [f"- {n}화: {x}" for x in rev["author_needed"]]
+                     "'(변경: 이전 값 → 새 값)'으로. 한 항목에 사실 하나. 인물의 짐작·거짓말·소문은 사실이 아니라 "
+                     "'(○○의 짐작)'처럼 누구의 말인지 붙인다.\n"
+                     "요약: 이 화에서 일어난 일 한 줄.",
+                     effort="low", max_tokens=8000, schema=LEDGER_SCHEMA)
+        facts = "\n".join(f"- {x}" for x in led["사실"]) or "- 없음"
+        write(ledger_p, (read(ledger_p) or "# 장부 (회차별 확정 사실)\n") + f"\n## {n}화\n{facts}\n")
+        write(summ_p, (read(summ_p) + "\n" if read(summ_p) else "") + f"- {n}화: {led['요약']}")
+        if author_needed:
+            author_items += [f"- {n}화: {x}" for x in author_needed]
         state["written"] = n
         save_state(work, state)
         if n == arc["끝화"]:
@@ -790,6 +893,8 @@ def main():
             agg = {}
             for line in read(p).splitlines():
                 r = json.loads(line)
+                if r.get("검사") == "미실행":
+                    continue
                 k = (r.get("프롬프트판", "?"), r["단계"])
                 a_ = agg.setdefault(k, [0, 0, 0, 0])
                 a_[0] += 1; a_[1] += len(r["수치미달"]); a_[2] += r["E"]; a_[3] += r["W"]
