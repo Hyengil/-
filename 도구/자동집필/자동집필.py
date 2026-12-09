@@ -29,7 +29,7 @@ SYS_DIR = HERE.parent.parent                      # 집필시스템
 HOME = Path(os.path.expanduser("~"))
 MODEL = "claude-opus-5-5"
 # 집필 프롬프트를 바꿀 때마다 올린다. 초고검사.jsonl에 같이 적혀, 판별로 초고 품질을 비교할 수 있다.
-PROMPT_VERSION = "2026-12-09b 부분교체+끝규칙조정"
+PROMPT_VERSION = "2026-12-09c 허용범위+승인견본+장부출처"
 # 1M 토큰당 달러 (claude-api 스킬 가격표, 2026-11-03 기준). 캐시 쓰기 5분 = 입력의 1.25배.
 PRICE = {"in": 4.00, "out": 20.00, "cache_read": 0.20, "cache_write": 5.00}
 
@@ -299,9 +299,11 @@ class Caller:
             return json.dumps({"edits": [{"지적": 1, "원문": "모의 본문 문장이다. 모의", "교체": "모의 본문 문장이다. 고친"}]},
                               ensure_ascii=False)
         if schema and "사실" in schema["properties"]:
-            return json.dumps({"사실": ["모의 사실"], "요약": "모의 요약"}, ensure_ascii=False)
+            return json.dumps({"사실": [{"대상": "모의", "내용": "모의 사실", "근거": "모의", "아는인물": "독자만",
+                                         "상태": "확정"}], "요약": "모의 요약"}, ensure_ascii=False)
         if schema:
-            return json.dumps({"must_fix": [{"인용": "모의 본문 문장이다.", "문제": "모의", "방향": "모의"}],
+            return json.dumps({"must_fix": [{"인용": "모의 본문 문장이다.", "허용범위": "모의 본문 문장이다.", "범위이유": "",
+                                             "문제": "모의", "방향": "모의"}],
                                "author_needed": []}, ensure_ascii=False)
         m = re.search(r"(\d+)화", tag)
         if tag.startswith("draft") or tag.startswith("revise"):
@@ -344,10 +346,15 @@ def reviewer_text():
 def exemplar_text():
     """3_작가수정사례.md의 표를 '원래 → 작가' 견본으로 바꾼다. 금지 목록보다 견본을 더 잘 따르기 때문."""
     src = read(SYS_DIR / "규칙" / "3_작가수정사례.md")
-    items = []
+    items, keep, approve = [], [], False
     for ln in src.splitlines():
+        if ln.startswith("## "):
+            approve = "승인" in ln
         cells = [x.strip() for x in ln.strip().strip("|").split("|")]
-        if len(cells) != 3 or cells[0] in ("원래", "") or set(cells[0]) <= set("-"):
+        if len(cells) != 3 or cells[0] in ("원래", "장면", "") or set(cells[0]) <= set("-"):
+            continue
+        if approve:                            # 살린 표현: 고치지 말아야 할 견본
+            keep.append(f"- 살린 것: {cells[1]}\n  (장면: {cells[0]} / 근거: {cells[2]})")
             continue
         before, after, lesson = cells
         if after.startswith("(") or len(after) <= 3:   # 작가 문장이 아니라 설명·수치뿐인 줄
@@ -356,7 +363,10 @@ def exemplar_text():
     head = ("[작가 수정 견본] 다른 연재작에서 작가가 AI 초고를 직접 고친 실제 사례다. 인물 이름·소재는 그 작품의 것이므로 "
             "가져오지 않는다('관리자'는 그 작품의 1인칭 주인공이다. 이 작품 주인공의 성향은 기획을 따른다). 배울 것은 '어떻게 바꿨는가'다: 잘린 말을 끝까지 말하게, 지칭을 명사로, 판단 뒤에 근거를, "
             "단정을 짐작으로, 요약 서술을 인물의 반응·대사로. 작가는 깎지 않고 덧붙여서 고친다.")
-    return head + "\n\n" + "\n".join(items)
+    out = head + "\n\n" + "\n".join(items)
+    if keep:
+        out += ("\n\n[작가 승인 견본 — 공식처럼 보여도 작가가 살린 표현. 이런 것은 쓰고, 고치지 않는다]\n" + "\n".join(keep))
+    return out
 
 
 # 지시 맨 끝(쓰기 직전)에 다시 붙이는 핵심 문체 규칙. 긴 맥락 중간의 규칙보다 끝의 규칙이 잘 지켜진다.
@@ -586,7 +596,10 @@ def cmd_arcs(c, work, episodes, upto=None):
         crit = c.cross_critique(f"아크{a['번호']}-검사", system,
                       f"직전 아크 회차표:\n{prev_tables or '(첫 아크)'}\n\n검사할 회차표:\n{table}\n\n"
                       "문제만 찾아라: 기획·연대기와의 모순, 빠진 회차, 인과 구멍, 장치 없는 회차 3연속, 같은 패턴 반복, "
-                      "핵심 카드를 너무 일찍 씀, 주인공 우위 상실이 길어짐. '- [화] 문제 → 고칠 방향' 한 줄씩. "
+                      "핵심 카드를 너무 일찍 씀, 주인공 우위 상실이 길어짐, 독자 기대를 밀어냄(직전 화까지 읽은 독자가 "
+                      "이 화에서 보고 싶은 것을 이 화가 채우거나 더 흥미롭게 비트는가: 예컨대 새 장비를 얻은 다음 화는 "
+                      "전에 실패한 일을 그 장비로 처음 해내는 장면이 보상인데, 단기 악역 등장으로 그 장면이 밀리면 문제). "
+                      "'- [화] 문제 → 고칠 방향' 한 줄씩. "
                       "없으면 정확히 '문제 없음'.", effort="medium")
         if crit.strip() != "문제 없음":
             table = c.call(f"아크{a['번호']}-수정", system,
@@ -605,8 +618,9 @@ REVIEW_SCHEMA = {
     "properties": {
         "must_fix": {"type": "array", "items": {
             "type": "object",
-            "properties": {"인용": {"type": "string"}, "문제": {"type": "string"}, "방향": {"type": "string"}},
-            "required": ["인용", "문제", "방향"], "additionalProperties": False}},
+            "properties": {"인용": {"type": "string"}, "허용범위": {"type": "string"}, "범위이유": {"type": "string"},
+                           "문제": {"type": "string"}, "방향": {"type": "string"}},
+            "required": ["인용", "허용범위", "범위이유", "문제", "방향"], "additionalProperties": False}},
         "author_needed": {"type": "array", "items": {"type": "string"}}},
     "required": ["must_fix", "author_needed"], "additionalProperties": False}
 
@@ -622,15 +636,29 @@ REVISE_SCHEMA = {
 # 장부와 요약은 같은 채택본에서 한 번에 만든다
 LEDGER_SCHEMA = {
     "type": "object",
-    "properties": {"사실": {"type": "array", "items": {"type": "string"}}, "요약": {"type": "string"}},
+    "properties": {"사실": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"대상": {"type": "string"}, "내용": {"type": "string"}, "근거": {"type": "string"},
+                       "아는인물": {"type": "string"}, "상태": {"type": "string", "enum": ["확정", "짐작", "작가미결"]}},
+        "required": ["대상", "내용", "근거", "아는인물", "상태"], "additionalProperties": False}},
+        "요약": {"type": "string"}},
     "required": ["사실", "요약"], "additionalProperties": False}
+
+
+def _hits(text, needle):
+    out, p = [], text.find(needle) if needle else -1
+    while p != -1:
+        out.append((p, p + len(needle)))
+        p = text.find(needle, p + 1)
+    return out
 
 
 def apply_edits(text, fixes, edits):
     """edits를 순서대로 작업본에 끼워 넣는다. 받아들이는 조건:
     - 지적 번호가 있는 지적을 가리킨다
     - 원문이 현재 작업본에서 정확히 한 곳과 일치한다
-    - 그 자리가 해당 지적의 인용 위치와 겹친다(지적 범위 밖 문장은 바꿀 수 없다)
+    - 원문과 교체를 비교해 **실제로 바뀌는 글자**가, 그 지적의 인용을 품은 허용범위 안에만 있다
+      (허용범위는 검수자가 정한다: 오탈자는 그 어절, 어색한 서술은 그 문장, 호응 오류는 관련 발화까지)
     돌려주는 것: (새 작업본, 적용 목록, 거절 목록[(edit, 이유)])"""
     applied, rejected = [], []
     for e in edits:
@@ -646,31 +674,37 @@ def apply_edits(text, fixes, edits):
             rejected.append((e, f"원문이 작업본 {cnt}곳과 일치한다(정확히 1곳이어야 한다)"))
             continue
         s = text.find(src)
-        t_end = s + len(src)
-        quote = fixes[i - 1]["인용"].strip()
-        hits, p = [], text.find(quote) if quote else -1
-        while p != -1:
-            hits.append((p, p + len(quote)))
-            p = text.find(quote, p + 1)
-        if not hits:
+        fx = fixes[i - 1]
+        quote = fx["인용"].strip()
+        rng = (fx.get("허용범위") or "").strip() or quote
+        qhits = _hits(text, quote)
+        if not qhits:
             rejected.append((e, "지적의 인용을 현재 작업본에서 찾을 수 없다"))
             continue
-        if not any(a < t_end and s < b for a, b in hits):
-            rejected.append((e, "원문이 지적한 인용 위치와 겹치지 않는다(지적 범위 밖 수정)"))
+        # 허용범위 중 인용을 품은 것만 유효하다
+        rhits = [(a, b) for a, b in _hits(text, rng) if any(a <= qa and qb <= b for qa, qb in qhits)]
+        if not rhits:
+            rejected.append((e, "허용범위가 작업본에 없거나 인용을 품지 않는다"))
             continue
-        # 인용이 든 줄(단락) 밖으로 번지면 안 된다. 여러 단락을 바꿔야 하는 지적은 검수자가 그 단락들을 통째로 인용한다
-        def region(a, b):
-            return text.rfind("\n", 0, a) + 1, (text.find("\n", b) if text.find("\n", b) != -1 else len(text))
-        if not any(region(a, b)[0] <= s and t_end <= region(a, b)[1] for a, b in hits if a < t_end and s < b):
-            rejected.append((e, "원문이 인용이 든 단락 밖까지 번진다(다른 대사·문장까지 바꾸려 함)"))
+        # 실제로 바뀌는 글자 구간: 원문과 교체의 공통 앞뒤를 뺀 나머지
+        pre = 0
+        while pre < min(len(src), len(dst)) and src[pre] == dst[pre]:
+            pre += 1
+        suf = 0
+        while suf < min(len(src), len(dst)) - pre and src[-1 - suf] == dst[-1 - suf]:
+            suf += 1
+        cs, ce = s + pre, s + len(src) - suf
+        if not any(a <= cs and ce <= b for a, b in rhits):
+            rejected.append((e, f"바뀌는 글자 «{src[pre:len(src) - suf][:80]}»가 허용범위 «{rng[:80]}» 밖에 있다"))
             continue
-        text = text[:s] + dst + text[t_end:]
+        text = text[:s] + dst + text[s + len(src):]
         applied.append(e)
     return text, applied, rejected
 
 
 def fixes_text(fixes):
-    return "\n".join(f"{k}. [{f.get('출처', '?')}] 인용: «{f['인용']}»\n   문제: {f['문제']}\n   방향: {f['방향']}"
+    return "\n".join(f"{k}. [{f.get('출처', '?')}] 인용: «{f['인용']}»\n   허용범위(이 안의 글자만 바꿀 수 있다): "
+                     f"«{f.get('허용범위') or f['인용']}»\n   문제: {f['문제']}\n   방향: {f['방향']}"
                      for k, f in enumerate(fixes, 1))
 
 
@@ -774,6 +808,8 @@ def cmd_write(c, work, start, end):
         print(f"{n}화")
         draft = c.call(f"draft{n}화", sys_write, (ctx,
                        f"{n}화를 써라. 회차표의 {n}화 줄이 정한 사건을 쓰고, 장부와 모순되지 않게 한다. "
+                       "장부의 '아는 인물'에 없는 인물은 그 사실을 아는 듯 말하지 않고, '짐작'은 사실처럼 서술하지 않으며, "
+                       "'작가미결'은 이 화에서 확정하지 않는다. "
                        "공백·부호 제외 3,000자를 넘긴 뒤 자연스러운 지점에서 끊는다. 회차 끝 규칙을 지킨다. "
                        f"첫 줄은 '{n}화. 제목', 둘째 줄은 빈 줄, 그다음 본문. 원고 외의 말은 쓰지 않는다."
                        + tail_rules(work)),
@@ -793,8 +829,11 @@ def cmd_write(c, work, start, end):
         review_focus = "\n\n[특히 볼 것 — 집필자에게 준 문체 핵심과 같다]\n" + "\n".join(f"- {x}" for x in TAIL_CORE)
         review_ask = (f"{ctx}\n\n===== 검수할 {n}화 =====\n{draft}\n\n===== 자동 검사 결과 =====\n{lint_out}\n\n"
                       "must_fix: 반드시 고칠 것. 자동 검사 E 항목 포함. 항목마다\n"
-                      "- 인용: 검수할 원고에서 문제가 있는 부분을 글자 그대로 복사한다. 문장 오류면 그 어절·문장, "
-                      "사건 오류면 바꿔야 할 단락 전체(수정은 인용이 든 단락 안에서만 허용된다). 원고에 없는 글을 쓰지 않는다.\n"
+                      "- 인용: 검수할 원고에서 문제가 있는 부분을 글자 그대로 복사한다. 원고에 없는 글을 쓰지 않는다.\n"
+                      "- 허용범위: 수정자가 바꿔도 되는 구간을 원고에서 글자 그대로 복사한다. 인용을 품어야 하고, 앱은 이 "
+                      "구간 밖의 글자가 바뀌면 그 수정을 거절한다. 가장 좁게 잡는다: 오탈자는 그 어절, 어색한 서술은 그 "
+                      "문장, 호응 오류는 관련된 두 발화까지, 사건 오류는 바꿔야 할 단락까지.\n"
+                      "- 범위이유: 허용범위를 문장보다 넓게 잡았으면 그 이유. 아니면 빈 문자열.\n"
                       "- 문제: 왜 고쳐야 하는지(어긴 규칙·장부 사실).\n"
                       "- 방향: 무엇을 어떻게 바꾸고 무엇은 그대로 둘지.\n"
                       "author_needed: 규칙·기획으로 정할 수 없어 작가만 정할 수 있는 것(대개 비어 있다). "
@@ -818,8 +857,8 @@ def cmd_write(c, work, start, end):
                              "고칠 것마다 '원문 → 교체'를 낸다. 원고 전체를 다시 쓰지 않는다.\n"
                              "- 지적: 위 번호.\n"
                              "- 원문: 현재 작업본에서 글자·띄어쓰기·줄바꿈까지 그대로 복사한 연속 구간. 작업본에서 정확히 한 곳과만 "
-                             "일치해야 하고, 그 지적의 인용 부분과 겹치며, 인용이 든 단락 밖으로 번지면 안 된다(앱이 거절한다). "
-                             "가장 작은 단위로 잡는다(문장 오류면 어절·문장).\n"
+                             "일치해야 한다. 원문과 교체를 비교해 실제로 바뀌는 글자는 그 지적의 허용범위 안에만 있어야 한다"
+                             "(앱이 글자 단위로 대조해 밖이면 거절한다).\n"
                              "- 교체: 그 구간을 대신할 글. 지적과 상관없는 말·대사·사건은 원문 그대로 남긴다.\n"
                              "두 검수자의 지적이 겹치면 한 번만 고친다. 서로 어긋나면 규칙과 장부에 맞는 쪽을 따른다. "
                              "비결함 목록에 있는 것이나 규칙상 고칠 필요가 없는 지적은 edits에 넣지 않는다."
@@ -836,13 +875,18 @@ def cmd_write(c, work, start, end):
             log_draft_check(work, n, "수정후", run_lint(path)[1])
         led = c.call(f"ledger{n}화", [("너는 연재 장부 관리자다. 확정된 사실만 짧게 기록한다.", False)],
                      f"===== 현재 장부 =====\n{read(ledger_p) or '(비어 있음)'}\n\n===== {n}화 (채택본) =====\n{final}\n\n"
-                     "사실: 이 화에서 새로 확정되거나 바뀐 사실만(인물 이름·관계·말투, 능력 수치, 물건·잔량, "
-                     "장소, 돈, 날짜, 떡밥의 생김·회수). 장부에 이미 있는 사실은 다시 쓰지 않는다. 바뀐 것은 "
-                     "'(변경: 이전 값 → 새 값)'으로. 한 항목에 사실 하나. 인물의 짐작·거짓말·소문은 사실이 아니라 "
-                     "'(○○의 짐작)'처럼 누구의 말인지 붙인다.\n"
+                     "사실: 이 화에서 새로 확정되거나 바뀐 것만(인물 이름·관계·소속·부상·말투, 능력 수치, 물건·잔량, "
+                     "장소, 돈, 날짜, 떡밥의 생김·회수). 장부에 이미 있는 것은 다시 쓰지 않는다. 한 항목에 하나.\n"
+                     "- 대상: 인물·물건·장소·세력 이름.\n"
+                     "- 내용: 바뀐 것은 '이전 값 → 새 값'으로(이전 상태가 이 화까지 유효했다는 뜻이 된다).\n"
+                     "- 근거: 이 화 원고에서 그 사실이 드러난 구절을 글자 그대로 짧게.\n"
+                     "- 아는인물: 작중에서 이 사실을 직접 보거나 들은 인물(독자만 아는 서술이면 '독자만').\n"
+                     "- 상태: 확정 / 짐작(인물의 추정·거짓말·소문) / 작가미결(원고가 정하지 않고 넘긴 것).\n"
                      "요약: 이 화에서 일어난 일 한 줄.",
                      effort="low", max_tokens=8000, schema=LEDGER_SCHEMA)
-        facts = "\n".join(f"- {x}" for x in led["사실"]) or "- 없음"
+        facts = "\n".join(
+            f"- [{x['대상']}] {x['내용']} (아는 인물: {x['아는인물']} / {x['상태']} / 근거: «{x['근거'][:80]}»)"
+            for x in led["사실"]) or "- 없음"
         write(ledger_p, (read(ledger_p) or "# 장부 (회차별 확정 사실)\n") + f"\n## {n}화\n{facts}\n")
         write(summ_p, (read(summ_p) + "\n" if read(summ_p) else "") + f"- {n}화: {led['요약']}")
         if author_needed:
