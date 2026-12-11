@@ -84,14 +84,36 @@ def load_key():
 
 
 # ----------------------------------------------------------------- 모델 호출
+def find_claude_cli():
+    """Claude Code 명령줄 도구 위치. CLAUDE_CLI 환경변수(시험용)가 있으면 그것을 쓴다."""
+    import shutil
+    if os.environ.get("CLAUDE_CLI"):
+        return os.environ["CLAUDE_CLI"].split("|")
+    for cand in (shutil.which("claude"), str(HOME / ".local" / "bin" / "claude.exe")):
+        if cand and Path(cand).exists():
+            return [cand]
+    return None
+
+
+# 구독 한도·로그인 문제를 알아보는 말(문서에 정확한 문구가 없어 넓게 잡는다)
+CC_LIMIT = re.compile(r"usage limit|rate limit|limit reached|hit your limit|limit.*reset|resets? (at|in)|한도", re.I)
+CC_AUTH = re.compile(r"not logged in|please run /login|/login|login expired|time limit|invalid api key|authentication|"
+                     r"unauthori[sz]ed|credit balance", re.I)
+
+
 class Caller:
-    def __init__(self, work_dir, budget, dry_run=False):
+    def __init__(self, work_dir, budget, dry_run=False, engine="api"):
         self.work = work_dir
         self.budget = budget
         self.dry = dry_run
+        self.engine = engine
         self.log_path = work_dir / "_자동" / "비용.jsonl"
         self.spent = self._spent_so_far()
-        if not dry_run:
+        if engine == "claude-code" and not dry_run:
+            self.cli = find_claude_cli()
+            if not self.cli:
+                sys.exit("Claude Code 명령줄 도구가 없습니다. 사용법.md의 '구독으로 돌리기' 설치 단계를 먼저 해 주세요.")
+        elif not dry_run:
             import anthropic
             key = load_key()
             if not key:
@@ -245,6 +267,8 @@ class Caller:
             usage = {"input_tokens": 1000, "output_tokens": 500,
                      "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
             stop = "end_turn"
+        elif self.engine == "claude-code":
+            return self._cc_call(tag, system_blocks, content, effort, max_tokens, schema)
         else:
             import anthropic
             try:
@@ -288,6 +312,107 @@ class Caller:
         if schema:
             return json.loads(text)
         return text
+
+    # ------------------------------------------------- 구독(Claude Code 명령줄)으로 부르기
+    def _cc_run(self, sys_file, prompt, effort, max_tokens):
+        """claude -p 한 번. (결과 객체, 원문 출력). 한도면 초기화까지 기다렸다 다시, 로그인 문제면 멈춤."""
+        cwd = self.work / "_자동" / "cc_빈폴더"      # 프로젝트 CLAUDE.md·기억을 읽지 않게 빈 폴더에서 돈다
+        cwd.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
+            env.pop(k, None)                       # API 키가 보이면 구독 대신 API로 청구된다
+        env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_tokens)
+        args = self.cli + ["-p", "표준 입력으로 받은 글이 이번 작업 지시 전부다. 그대로 수행하고 결과만 출력한다. "
+                                 "파일을 읽거나 도구를 쓰지 않는다.",
+                           "--output-format", "json", "--model", MODEL, "--effort", effort,
+                           "--disallowedTools", "*", "--max-turns", "3", "--no-session-persistence",
+                           self._sys_flag, str(sys_file)]
+        waited = 0
+        while True:
+            r = subprocess.run(args, input=prompt.encode("utf-8"), capture_output=True, cwd=str(cwd), env=env,
+                               timeout=3 * 3600)
+            out = (r.stdout or b"").decode("utf-8", errors="replace").strip()
+            err = (r.stderr or b"").decode("utf-8", errors="replace").strip()
+            if r.returncode != 0 and self._sys_flag == "--system-prompt-file" and re.search(
+                    r"unknown option|unrecognized|system-prompt-file", err, re.I):
+                self._sys_flag = "--append-system-prompt-file"   # 대체 옵션으로 한 번 더
+                args[-2] = self._sys_flag
+                continue
+            try:
+                obj = json.loads(out[out.find("{"):]) if "{" in out else {}
+            except Exception:
+                obj = {}
+            msg = (obj.get("result") if isinstance(obj.get("result"), str) else "") + "\n" + err + "\n" + out[-500:]
+            failed = r.returncode != 0 or obj.get("is_error") or not obj
+            if failed and CC_LIMIT.search(msg):
+                if waited == 0:
+                    report(self.work, "구독 한도", f"주간·시간 한도에 닿아 기다립니다. 초기화되면 저절로 이어 갑니다.\n{msg.strip()[:300]}")
+                m = re.search(r"\|(\d{10})", msg)        # 'limit reached|<초기화 시각>' 형식이면 그때까지
+                sleep = max(60, int(m.group(1)) - int(datetime.datetime.now().timestamp()) + 60) if m else 1800
+                print(f"  구독 한도: {sleep // 60}분 뒤 다시 시도", flush=True)
+                import time
+                time.sleep(min(sleep, 6 * 3600))
+                waited += 1
+                continue
+            if failed and CC_AUTH.search(msg):
+                raise Stopped("Claude Code 로그인 문제로 멈춤. 명령창에서 claude 를 실행해 /login 으로 구독 계정에 다시 "
+                              f"로그인한 뒤 같은 명령으로 이어 하세요.\n{msg.strip()[:300]}")
+            if failed:
+                raise Stopped(f"Claude Code 실행 실패(종료 코드 {r.returncode}).\n{msg.strip()[:500]}")
+            return obj, out
+
+    def _cc_call(self, tag, system_blocks, content, effort, max_tokens, schema):
+        if not hasattr(self, "_sys_flag"):
+            self._sys_flag = "--system-prompt-file"
+        user = content if isinstance(content, str) else content[0]["text"] + "\n\n" + content[1]["text"]
+        if schema:
+            user += ("\n\n[출력 형식] 다른 말 없이 아래 JSON 스키마에 맞는 JSON 객체 하나만 출력한다. "
+                     "코드 블록 표시(```)도 쓰지 않는다.\n" + json.dumps(schema, ensure_ascii=False))
+        sys_file = self.work / "_자동" / "cc_시스템.txt"
+        sys_file.parent.mkdir(parents=True, exist_ok=True)
+        sys_file.write_text("\n\n".join(t for t, _ in system_blocks), encoding="utf-8")
+        obj, raw = self._cc_run(sys_file, user, effort, max_tokens)
+        text = obj.get("result", "")
+        stop = obj.get("stop_reason") or obj.get("subtype") or ""
+        self._cc_log(tag, obj, stop)
+        if stop in ("max_tokens", "error_max_tokens"):
+            raise Stopped(f"{tag}: 출력이 최대 길이에서 잘렸습니다.")
+        if not schema:
+            return text
+        parsed = self._json_from(text)
+        if parsed is None:                         # JSON이 깨졌으면 한 번만 고쳐 받는다
+            fix, _ = self._cc_run(sys_file, "아래 글을 지정된 JSON 스키마에 맞는 JSON 객체 하나로만 다시 출력하라. "
+                                  "내용은 바꾸지 않는다.\n\n[스키마]\n" + json.dumps(schema, ensure_ascii=False)
+                                  + "\n\n[글]\n" + text, "low", 32000)
+            self._cc_log(tag + "-JSON수리", fix, fix.get("subtype", ""))
+            parsed = self._json_from(fix.get("result", ""))
+        if parsed is None or not all(k in parsed for k in schema.get("required", [])):
+            raise Stopped(f"{tag}: Claude Code가 형식에 맞는 JSON을 돌려주지 않았습니다.\n{text[:300]}")
+        return parsed
+
+    @staticmethod
+    def _json_from(text):
+        t = re.sub(r"^```(?:json)?\s*|\s*```$", "", (text or "").strip())
+        a, b = t.find("{"), t.rfind("}")
+        if a == -1 or b <= a:
+            return None
+        try:
+            return json.loads(t[a:b + 1])
+        except Exception:
+            return None
+
+    def _cc_log(self, tag, obj, stop):
+        """구독 호출은 실제 청구가 없다. 명령줄 도구가 알려 주는 API 환산 금액만 따로 적는다(예산에 안 셈)."""
+        u = obj.get("usage") or {}
+        rec = {"t": datetime.datetime.now().isoformat(timespec="seconds"), "tag": tag, "stop": stop, "engine": "claude-code",
+               "usd": 0, "환산usd": round(float(obj.get("total_cost_usd") or 0), 4), "total": round(self.spent, 4),
+               "input_tokens": u.get("input_tokens", 0), "output_tokens": u.get("output_tokens", 0),
+               "cache_read_input_tokens": u.get("cache_read_input_tokens", 0),
+               "cache_creation_input_tokens": u.get("cache_creation_input_tokens", 0)}
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(f"  [{tag}] 구독 (API 환산 {rec['환산usd']:.3f}$) stop={stop}", flush=True)
 
     @staticmethod
     def _fake(tag, schema):
@@ -1046,6 +1171,8 @@ def main():
     ap.add_argument("--to", dest="end", type=int)
     ap.add_argument("--budget", type=float, help="이번 실행 포함 누적 달러 상한")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--engine", choices=["api", "claude-code"],
+                    help="api: API 크레딧 / claude-code: 구독 사용량(Claude Code 명령줄). 없으면 .env의 ENGINE, 그것도 없으면 api")
     a = ap.parse_args()
     work = Path(a.work) if Path(a.work).is_absolute() else SYS_DIR / "작품" / a.work
     work.mkdir(parents=True, exist_ok=True)
@@ -1056,6 +1183,11 @@ def main():
         return
     if a.cmd == "cost":
         print(f"누적 비용: {Caller(work, None, dry_run=True).spent:.2f}달러")
+        lp = work / "_자동" / "비용.jsonl"
+        if lp.exists():
+            sub = [json.loads(x) for x in read(lp).splitlines() if '"claude-code"' in x]
+            if sub:
+                print(f"구독 호출 {len(sub)}번 (청구 없음, API였다면 약 {sum(x['환산usd'] for x in sub):.2f}달러)")
         p = draft_log_path(work)
         if p.exists():                         # 프롬프트판별 초고 품질(자동 검사에 걸린 평균 개수)
             agg = {}
@@ -1070,7 +1202,9 @@ def main():
             for (ver, st), (k_, f_, e_, w_) in agg.items():
                 print(f"  {ver} | {st} | {k_} | {f_/k_:.1f} | {e_/k_:.1f} | {w_/k_:.1f}")
         return
-    c = Caller(work, a.budget, dry_run=a.dry_run)
+    engine = a.engine or load_env("ENGINE") or "api"
+    print(f"엔진: {'구독(Claude Code)' if engine == 'claude-code' else 'API 크레딧'}", flush=True)
+    c = Caller(work, a.budget, dry_run=a.dry_run, engine=engine)
     try:
         if a.cmd in ("plan", "all"):
             cmd_plan(c, work, a.theme)
