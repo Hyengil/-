@@ -578,6 +578,9 @@ AUTHOR_PRINCIPLE = """[작가 원칙 — 반드시 지킨다]
 
 def plan_files(work):
     out = []
+    fb = read(work / "기획" / "작가피드백.md")
+    if fb:
+        out.append("===== 기획\\작가피드백.md (작가가 직접 준 지시. 아래 기획 파일과 어긋나면 이것이 이긴다) =====\n" + fb)
     for _, fname, title in PLAN_STAGES:
         t = read(work / "기획" / f"{fname}.md")
         if t:
@@ -652,24 +655,64 @@ def cmd_feedback(c, work):
     if not fb.strip():
         sys.exit("피드백.md 가 비어 있습니다.")
     system = [(AUTHOR_PRINCIPLE + "\n\n===== 기획 스킬 =====\n" + planner_text(), True)]
+    stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
+    # 작가 피드백은 원문 그대로 누적해 두고, 이후 모든 단계(아크·집필)가 기획과 함께 읽는다.
+    acc = work / "기획" / "작가피드백.md"
+    if not read(acc):
+        write(acc, "# 작가 피드백 (원문 누적, 기획보다 우선)\n")
+    if fb.strip() not in read(acc):
+        with open(acc, "a", encoding="utf-8") as f:
+            f.write(f"\n\n## {stamp}\n\n{fb.strip()}\n")
+    state = load_state(work)
+    fbstate = state.setdefault("feedback", {})
+    if fbstate.get("stamp_src") != fb.strip()[:200]:
+        fbstate.clear()
+        fbstate["stamp_src"] = fb.strip()[:200]
+        fbstate["done"] = []
+        save_state(work, state)
     allplan = plan_files(work)
-    changed = []
+    ask_head = (f"이번 작가 피드백:\n{fb}\n\n전체 기획(맨 앞은 작가 피드백 누적본):\n{allplan}\n\n")
     for n, fname, title in PLAN_STAGES:
         p = work / "기획" / f"{fname}.md"
-        if not p.exists():
+        if not p.exists() or fname in fbstate["done"]:
             continue
-        out = c.call(f"fb-{fname}", system,
-                     f"작가 피드백:\n{fb}\n\n전체 기획:\n{allplan}\n\n고칠 파일: 기획\\{fname}.md\n\n"
+        print(f"피드백 반영: {fname}")
+        out = c.call(f"fb-{fname}", system, ask_head + f"고칠 파일: 기획\\{fname}.md\n\n"
                      "작가 피드백이 이 파일에 영향을 주면, 피드백을 반영하고 그 여파(수치, 회차, 표, 자기 검사)까지 "
-                     "맞춘 파일 전체를 다시 써라. 영향이 없으면 정확히 '변경 없음'만 써라.", effort="high")
+                     "맞춘 파일 전체를 다시 써라. 작가가 답한 질문은 '작가 확인' 칸에서 지우고 답을 본문에 확정으로 쓴다. "
+                     "'기본값으로 진행한 검토안' 같은 상태 문구도 답에 맞게 고친다. 작가가 짧게 하라고 한 곳은 짧게 줄이고, "
+                     "작가가 빼라고 한 이야기는 흔적 없이 뺀다. 영향이 없으면 정확히 '변경 없음'만 써라. "
+                     "파일 내용 외의 말은 쓰지 않는다.", effort="high")
         if out.strip() != "변경 없음":
+            crit = c.cross_critique(f"fb-{fname}-검사", system, ask_head + f"피드백을 반영한 기획\\{fname}.md:\n{out}\n\n"
+                                    "문제만 찾아라: 작가 피드백의 항목 중 이 파일에 반영되지 않았거나 어긋나게 반영된 것, "
+                                    "작가가 빼라고 한 이야기가 남은 곳, 다른 기획 파일과의 모순, 반영하면서 새로 생긴 인과 구멍. "
+                                    "'- 문제 → 고칠 방향' 한 줄씩. 없으면 정확히 '문제 없음'.", effort="medium")
+            if crit.strip() != "문제 없음":
+                out = c.call(f"fb-{fname}-수정", system, ask_head + f"기획\\{fname}.md:\n{out}\n\n검사 결과:\n{crit}\n\n"
+                             "모두 반영해 파일 전체를 다시 써라. 파일 내용 외의 말은 쓰지 않는다.", effort="high")
             write(p, out)
-            changed.append(fname)
+            fbstate.setdefault("changed", []).append(fname)
             allplan = plan_files(work)
-    done = work / "피드백_반영됨" / (datetime.datetime.now().strftime("%Y%m%d_%H%M") + ".md")
+            ask_head = (f"이번 작가 피드백:\n{fb}\n\n전체 기획(맨 앞은 작가 피드백 누적본):\n{allplan}\n\n")
+        fbstate["done"].append(fname)
+        save_state(work, state)
+    changed = fbstate.get("changed", [])
+    # 기획이 바뀌었으면 옛 기획으로 짠 아크 설계는 버리고(옮겨 두고) 다시 짠다.
+    old = work / "피드백_반영됨" / f"{stamp}_이전설계"
+    if changed and "arcs" in state:
+        old.mkdir(parents=True, exist_ok=True)
+        for f in list((work / "설계").glob("아크*.md")):
+            f.replace(old / f.name)
+        state.pop("arcs", None)
+        state.pop("arcs_done", None)
+    state.pop("feedback", None)
+    save_state(work, state)
+    done = work / "피드백_반영됨" / f"{stamp}.md"
     done.parent.mkdir(parents=True, exist_ok=True)
     (work / "피드백.md").replace(done)
-    report(work, "피드백 반영", "고친 파일: " + (", ".join(changed) or "없음"))
+    report(work, "피드백 반영", "고친 파일: " + (", ".join(changed) or "없음")
+           + ("\n옛 아크 설계는 피드백_반영됨\\" + old.name + " 로 옮겼고, 다음 실행에서 다시 짠다." if old.exists() else ""))
     print("피드백 반영:", changed)
 
 
@@ -1208,7 +1251,7 @@ def main():
     try:
         if a.cmd in ("plan", "all"):
             cmd_plan(c, work, a.theme)
-        if a.cmd == "feedback":
+        if a.cmd == "feedback" or (a.cmd == "all" and read(work / "피드백.md").strip()):
             cmd_feedback(c, work)
         if a.cmd in ("arcs", "all"):
             cmd_arcs(c, work, a.episodes, a.end)
