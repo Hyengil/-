@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -95,6 +96,18 @@ def find_claude_cli():
     return None
 
 
+def find_codex_cli():
+    """Codex 명령줄(ChatGPT 구독) 위치. CODEX_CLI 환경변수(시험용, '|'로 나눔)가 있으면 그것을 쓴다."""
+    import shutil
+    if os.environ.get("CODEX_CLI"):
+        return os.environ["CODEX_CLI"].split("|")
+    for name in ("codex.cmd", "codex"):
+        cand = shutil.which(name)
+        if cand and not cand.lower().endswith(".ps1"):
+            return [cand]
+    return None
+
+
 # 구독 한도·로그인 문제를 알아보는 말(문서에 정확한 문구가 없어 넓게 잡는다)
 CC_LIMIT = re.compile(r"usage limit|rate limit|limit reached|hit your limit|limit.*reset|resets? (at|in)|한도", re.I)
 CC_AUTH = re.compile(r"not logged in|please run /login|/login|login expired|time limit|invalid api key|authentication|"
@@ -130,6 +143,14 @@ class Caller:
                 self.gpt = openai.OpenAI(api_key=load_env("OPENAI_API_KEY"), max_retries=4)
         elif dry_run and os.environ.get("MOCK_GPT"):
             self.gpt, self.gpt_model = "dry", "mock-gpt"
+        # GPT_ENGINE=codex 이면 처음부터 ChatGPT 구독(Codex 명령줄)으로. api(기본)면 크레딧이 떨어질 때 Codex로 넘어간다.
+        self.codex = None if dry_run else find_codex_cli()
+        self._codex_until = 0.0
+        if not dry_run and (load_env("GPT_ENGINE") or "").lower() == "codex" and self.gpt_model:
+            if self.codex:
+                self.gpt = "codex"
+            else:
+                print("  GPT_ENGINE=codex 인데 Codex 명령줄이 없습니다. GPT 검사는 빠집니다.", flush=True)
         # GPT 단가(1M 토큰당 달러). .env의 OPENAI_PRICE_IN / OPENAI_PRICE_OUT, 없으면 0으로 두고 토큰만 기록
         self.gpt_price = (float(load_env("OPENAI_PRICE_IN") or 0), float(load_env("OPENAI_PRICE_OUT") or 0),
                           float(load_env("OPENAI_PRICE_CACHED") or load_env("OPENAI_PRICE_IN") or 0))
@@ -168,6 +189,8 @@ class Caller:
             return None
         if self.budget is not None and self.spent >= self.budget:
             raise BudgetExceeded(f"예산 {self.budget}달러에 닿았습니다(지금까지 {self.spent:.2f}달러).")
+        if self.gpt == "codex":
+            return self._codex_call(tag, system_text, user_text, schema, effort)
         if self.gpt == "dry":
             self._dump(self.gpt_model + " (GPT)", "GPT-" + tag, effort, 32000, schema,
                        [(system_text, False)], [("사용자 입력", user_text)])
@@ -190,7 +213,13 @@ class Caller:
             except Exception as e:      # GPT가 실패해도 Claude 검수로 계속 간다. 실패는 보고에 남긴다
                 low = str(e).lower()
                 if "insufficient_quota" in low or "quota" in low or "billing" in low:
-                    self.gpt = None     # 크레딧 소진: 이후로는 Claude만 검수
+                    if self.codex:      # 크레딧 소진: ChatGPT 구독(Codex)으로 넘어간다
+                        self.gpt = "codex"
+                        msg = f"GPT 크레딧이 떨어져 {tag}부터 ChatGPT 구독(Codex)으로 검수합니다."
+                        print("  " + msg, flush=True)
+                        report(self.work, "GPT 교차검수", msg)
+                        return self._codex_call(tag, system_text, user_text, schema, effort)
+                    self.gpt = None     # Codex도 없으면 이후로는 Claude만 검수
                     msg = f"GPT 크레딧이 떨어져 {tag}부터 Claude만 검수합니다."
                 else:
                     msg = f"GPT-{tag} 실패: {type(e).__name__}: {str(e)[:300]}"
@@ -214,6 +243,84 @@ class Caller:
         if schema:
             try:
                 return json.loads(out)
+            except Exception:
+                return None
+        return out
+
+    def _codex_call(self, tag, system_text, user_text, schema, effort):
+        """ChatGPT 구독(Codex 명령줄)으로 GPT 검사 한 번. 한도에 걸리면 기다리지 않고 이번 검사만 빼고,
+        초기화 시각까지는 GPT 검사를 건너뛴다(Claude 쪽 진행을 막지 않으려고)."""
+        now = time.time()
+        if now < self._codex_until:
+            return None
+        cdir = self.work / "_자동" / "cc_빈폴더"
+        cdir.mkdir(parents=True, exist_ok=True)
+        outf = self.work / "_자동" / "cx_답.txt"
+        if outf.exists():
+            outf.unlink()
+        args = list(self.codex) + ["exec", "-", "-m", self.gpt_model, "-c", f"model_reasoning_effort={effort}",
+                                   "-c", 'approval_policy="never"', "-s", "read-only", "--skip-git-repo-check",
+                                   "--ephemeral", "--ignore-rules", "-C", str(cdir), "-o", str(outf), "--json"]
+        if schema:
+            sf = self.work / "_자동" / "cx_스키마.json"
+            sf.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
+            args += ["--output-schema", str(sf)]
+        prompt = ("[지시] 파일을 읽거나 명령을 실행하지 말고, 아래 내용만 보고 바로 답하라.\n\n"
+                  + system_text + "\n\n[입력]\n" + user_text)
+        env = {k: v for k, v in os.environ.items() if k not in ("OPENAI_API_KEY", "CODEX_API_KEY")}
+        try:
+            p = subprocess.run(args, input=prompt.encode("utf-8"), capture_output=True, timeout=3600, env=env)
+        except subprocess.TimeoutExpired:
+            msg = f"GPT-{tag}(구독) 시간 초과로 이번 검사는 뺍니다."
+            print("  " + msg, flush=True)
+            report(self.work, "GPT 교차검수", msg)
+            return None
+        text = (p.stdout or b"").decode("utf-8", "replace") + "\n" + (p.stderr or b"").decode("utf-8", "replace")
+        usage, err = {}, ""
+        for line in text.splitlines():
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            if ev.get("type") == "turn.completed":
+                usage = ev.get("usage") or {}
+            elif ev.get("type") in ("error", "turn.failed"):
+                err = ev.get("message") or (ev.get("error") or {}).get("message", "") or err
+        out = outf.read_text(encoding="utf-8") if outf.exists() else ""
+        if not out.strip():
+            err = err or text.strip()[-300:]
+            if re.search(r"usage limit|rate limit|try again", err, re.I):
+                wait = 30 * 60
+                m_ = re.search(r"try again at (\d{1,2}):(\d{2})\s*([AP]M)?", err, re.I)
+                if m_:
+                    h, mi = int(m_.group(1)), int(m_.group(2))
+                    if m_.group(3):
+                        h = h % 12 + (12 if m_.group(3).upper() == "PM" else 0)
+                    t = datetime.datetime.now().replace(hour=h, minute=mi, second=0, microsecond=0)
+                    if t < datetime.datetime.now():
+                        t += datetime.timedelta(days=1)
+                    wait = (t - datetime.datetime.now()).total_seconds() + 120
+                self._codex_until = now + min(wait, 7 * 24 * 3600)
+                until = datetime.datetime.fromtimestamp(self._codex_until).strftime("%m-%d %H:%M")
+                msg = f"ChatGPT 구독 한도: {until}까지 GPT 검사를 빼고 Claude만 검사합니다."
+            elif re.search(r"log ?in|auth|unauthori[sz]ed|401", err, re.I):
+                self.gpt = None
+                msg = "ChatGPT 구독(Codex) 로그인이 풀려 GPT 검사를 뺍니다. 명령창에서 codex login 후 다시 실행하세요."
+            else:
+                msg = f"GPT-{tag}(구독) 실패: {err[:300]}"
+            print("  " + msg, flush=True)
+            report(self.work, "GPT 교차검수", msg)
+            return None
+        rec = {"t": datetime.datetime.now().isoformat(timespec="seconds"), "tag": "GPT-" + tag,
+               "model": self.gpt_model, "engine": "codex", "usd": 0, "total": round(self.spent, 4),
+               "input_tokens": usage.get("input_tokens", 0), "cached_input_tokens": usage.get("cached_input_tokens", 0),
+               "output_tokens": usage.get("output_tokens", 0)}
+        with self.log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        print(f"  [GPT-{tag}] 구독(Codex)", flush=True)
+        if schema:
+            try:
+                return self._json_from(out)
             except Exception:
                 return None
         return out
@@ -682,12 +789,14 @@ def cmd_feedback(c, work):
         if not p.exists() or fname in fbstate["done"]:
             continue
         print(f"피드백 반영: {fname}")
-        out = c.call(f"fb-{fname}", system, ask_head + f"고칠 파일: 기획\\{fname}.md\n\n"
+        draft = work / "_자동" / f"초안_fb_{fname}.md"      # 끊겨도 초안은 다시 쓰지 않는다
+        out = read(draft) or c.call(f"fb-{fname}", system, ask_head + f"고칠 파일: 기획\\{fname}.md\n\n"
                      "작가 피드백이 이 파일에 영향을 주면, 피드백을 반영하고 그 여파(수치, 회차, 표, 자기 검사)까지 "
                      "맞춘 파일 전체를 다시 써라. 작가가 답한 질문은 '작가 확인' 칸에서 지우고 답을 본문에 확정으로 쓴다. "
                      "'기본값으로 진행한 검토안' 같은 상태 문구도 답에 맞게 고친다. 작가가 짧게 하라고 한 곳은 짧게 줄이고, "
                      "작가가 빼라고 한 이야기는 흔적 없이 뺀다. 영향이 없으면 정확히 '변경 없음'만 써라. "
                      "파일 내용 외의 말은 쓰지 않는다.", effort="high")
+        write(draft, out)
         if out.strip() != "변경 없음":
             crit = c.cross_critique(f"fb-{fname}-검사", system, ask_head + f"피드백을 반영한 기획\\{fname}.md:\n{out}\n\n"
                                     "문제만 찾아라: 작가 피드백의 항목 중 이 파일에 반영되지 않았거나 어긋나게 반영된 것, "
@@ -702,6 +811,8 @@ def cmd_feedback(c, work):
             ask_head = (f"이번 작가 피드백:\n{fb}\n\n전체 기획(맨 앞은 작가 피드백 누적본):\n{allplan}\n\n")
         fbstate["done"].append(fname)
         save_state(work, state)
+        if draft.exists():
+            draft.unlink()
     changed = fbstate.get("changed", [])
     # 기획이 바뀌었으면 옛 기획으로 짠 아크 설계는 버리고(옮겨 두고) 다시 짠다.
     old = work / "피드백_반영됨" / f"{stamp}_이전설계"
