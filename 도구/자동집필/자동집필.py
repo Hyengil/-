@@ -174,6 +174,11 @@ class Caller:
             out = Caller._fake(tag, schema)
             uin, uout = 1000, 500
         else:
+            k = load_env("OPENAI_API_KEY")      # 돌아가는 중에 작가가 .env의 키를 바꾸면 다음 호출부터 새 키로
+            if k and k != getattr(self, "_gpt_key", None):
+                import openai
+                self.gpt = openai.OpenAI(api_key=k, max_retries=4)
+                self._gpt_key = k
             kw = {"model": self.gpt_model, "instructions": system_text, "input": user_text,
                   "max_output_tokens": 32000}
             if self.gpt_model.startswith(("gpt-5", "gpt-6", "o")):
