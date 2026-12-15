@@ -105,6 +105,12 @@ def find_codex_cli():
         cand = shutil.which(name)
         if cand and not cand.lower().endswith(".ps1"):
             return [cand]
+    # 분리 실행(WMI)에서는 사용자 PATH가 빠질 수 있어 npm 기본 위치도 본다
+    for base in (os.environ.get("APPDATA"), os.path.expanduser(r"~\AppData\Roaming")):
+        if base:
+            cand = os.path.join(base, "npm", "codex.cmd")
+            if os.path.isfile(cand):
+                return [cand]
     return None
 
 
@@ -268,6 +274,9 @@ class Caller:
         prompt = ("[지시] 파일을 읽거나 명령을 실행하지 말고, 아래 내용만 보고 바로 답하라.\n\n"
                   + system_text + "\n\n[입력]\n" + user_text)
         env = {k: v for k, v in os.environ.items() if k not in ("OPENAI_API_KEY", "CODEX_API_KEY")}
+        # codex.cmd 옆 폴더와 node 폴더를 PATH 앞에 둔다(분리 실행에서 PATH가 짧을 때 대비)
+        extra = [os.path.dirname(self.codex[0])] + [d for d in (r"C:\Program Files\nodejs",) if os.path.isdir(d)]
+        env["PATH"] = os.pathsep.join(extra + [env.get("PATH", "")])
         try:
             p = subprocess.run(args, input=prompt.encode("utf-8"), capture_output=True, timeout=3600, env=env)
         except subprocess.TimeoutExpired:
