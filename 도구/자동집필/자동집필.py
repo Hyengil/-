@@ -30,6 +30,7 @@ SYS_DIR = HERE.parent.parent                      # 집필시스템
 HOME = Path(os.path.expanduser("~"))
 MODEL = "claude-opus-5-5"
 WRITE_MODEL = "claude-fable-5-2"   # 회차 초안·수정만 이 모델로(소설 품질이 갈리는 곳). 검수·장부·기획은 MODEL
+WRITE_EFFORT = "medium"            # 초안·수정 강도. high는 한 화에 생각을 7만 토큰쯤 써서 구독 한도가 빨리 닳는다
 # 집필 프롬프트를 바꿀 때마다 올린다. 초고검사.jsonl에 같이 적혀, 판별로 초고 품질을 비교할 수 있다.
 PROMPT_VERSION = "2026-12-09d 지적추적+장부대조+대사길이"
 # 1M 토큰당 달러 (claude-api 스킬 가격표, 2026-11-03 기준). 캐시 쓰기 5분 = 입력의 1.25배.
@@ -1203,7 +1204,7 @@ def cmd_write(c, work, start, end):
                        "공백·부호 제외 3,000자를 넘긴 뒤 자연스러운 지점에서 끊는다. 회차 끝 규칙을 지킨다. "
                        f"첫 줄은 '{n}화. 제목', 둘째 줄은 빈 줄, 그다음 본문. 원고 외의 말은 쓰지 않는다."
                        + tail_rules(work)),
-                       effort="high", model=WRITE_MODEL)
+                       effort=WRITE_EFFORT, model=WRITE_MODEL)
         title = draft.strip().splitlines()[0].strip()
         name = re.sub(r"^\d+화\.?\s*", "", title)
         safe = re.sub(r'[\\/:*?"<>|]', "", name)[:50] or "제목 없음"
@@ -1255,7 +1256,7 @@ def cmd_write(c, work, start, end):
                              "- 결과 '불필요': 비결함 목록·작가 승인 견본·규칙에 비추어 원문을 살려야 할 때. 이유에 그 근거를 적는다.\n"
                              "- 쓰지 않는 칸은 빈 문자열, 중복대상은 0.\n"
                              "두 검수자의 지적이 서로 어긋나면 규칙과 장부에 맞는 쪽을 적용하고 다른 쪽은 '불필요'로 이유를 적는다."
-                             + tail_rules(work)), effort="high", max_tokens=32000, schema=REVISE_SCHEMA,
+                             + tail_rules(work)), effort=WRITE_EFFORT, max_tokens=32000, schema=REVISE_SCHEMA,
                              model=WRITE_MODEL)
                 final, pending, extra = resolve_fixes(final, fixes, out.get("처리", []), allowed, status)
                 extra_all += extra
