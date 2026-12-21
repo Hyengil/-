@@ -29,6 +29,7 @@ HERE = Path(__file__).resolve().parent
 SYS_DIR = HERE.parent.parent                      # 집필시스템
 HOME = Path(os.path.expanduser("~"))
 MODEL = "claude-opus-5-5"
+WRITE_MODEL = "claude-fable-5-2"   # 회차 초안·수정만 이 모델로(소설 품질이 갈리는 곳). 검수·장부·기획은 MODEL
 # 집필 프롬프트를 바꿀 때마다 올린다. 초고검사.jsonl에 같이 적혀, 판별로 초고 품질을 비교할 수 있다.
 PROMPT_VERSION = "2026-12-09d 지적추적+장부대조+대사길이"
 # 1M 토큰당 달러 (claude-api 스킬 가격표, 2026-11-03 기준). 캐시 쓰기 5분 = 입력의 1.25배.
@@ -356,7 +357,8 @@ class Caller:
                     pass
         return total
 
-    def call(self, tag, system_blocks, user_text, effort="high", max_tokens=128000, schema=None):
+    def call(self, tag, system_blocks, user_text, effort="high", max_tokens=128000, schema=None, model=None):
+        model = model or MODEL
         """system_blocks: [(text, cache)] 순서대로. cache=True인 블록 끝에 캐시 지점을 둔다.
         user_text: 문자열, 또는 (캐시할 앞부분, 지시) 튜플."""
         if isinstance(user_text, tuple):
@@ -383,18 +385,18 @@ class Caller:
                 parts = [("사용자 입력 1 (캐시: 회차 맥락)", content[0]["text"]), ("사용자 입력 2 (지시)", content[1]["text"])]
             else:
                 parts = [("사용자 입력", content)]
-            self._dump(MODEL, tag, effort, max_tokens, schema, system_blocks, parts)
+            self._dump(model, tag, effort, max_tokens, schema, system_blocks, parts)
             text = self._fake(tag, schema)
             usage = {"input_tokens": 1000, "output_tokens": 500,
                      "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
             stop = "end_turn"
         elif self.engine == "claude-code":
-            return self._cc_call(tag, system_blocks, content, effort, max_tokens, schema)
+            return self._cc_call(tag, system_blocks, content, effort, max_tokens, schema, model)
         else:
             import anthropic
             try:
                 with self.client.beta.messages.stream(
-                    model=MODEL,
+                    model=model,
                     max_tokens=max_tokens,
                     system=system,
                     messages=[{"role": "user", "content": content}],
@@ -435,7 +437,7 @@ class Caller:
         return text
 
     # ------------------------------------------------- 구독(Claude Code 명령줄)으로 부르기
-    def _cc_run(self, sys_file, prompt, effort, max_tokens):
+    def _cc_run(self, sys_file, prompt, effort, max_tokens, model=None):
         """claude -p 한 번. (결과 객체, 원문 출력). 한도면 초기화까지 기다렸다 다시, 로그인 문제면 멈춤."""
         cwd = self.work / "_자동" / "cc_빈폴더"      # 프로젝트 CLAUDE.md·기억을 읽지 않게 빈 폴더에서 돈다
         cwd.mkdir(parents=True, exist_ok=True)
@@ -445,7 +447,7 @@ class Caller:
         env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_tokens)
         args = self.cli + ["-p", "표준 입력으로 받은 글이 이번 작업 지시 전부다. 그대로 수행하고 결과만 출력한다. "
                                  "파일을 읽거나 도구를 쓰지 않는다.",
-                           "--output-format", "json", "--model", MODEL, "--effort", effort,
+                           "--output-format", "json", "--model", model or MODEL, "--effort", effort,
                            "--disallowedTools", "*", "--max-turns", "3", "--no-session-persistence",
                            self._sys_flag, str(sys_file)]
         waited = 0
@@ -482,7 +484,7 @@ class Caller:
                 raise Stopped(f"Claude Code 실행 실패(종료 코드 {r.returncode}).\n{msg.strip()[:500]}")
             return obj, out
 
-    def _cc_call(self, tag, system_blocks, content, effort, max_tokens, schema):
+    def _cc_call(self, tag, system_blocks, content, effort, max_tokens, schema, model=None):
         if not hasattr(self, "_sys_flag"):
             self._sys_flag = "--system-prompt-file"
         user = content if isinstance(content, str) else content[0]["text"] + "\n\n" + content[1]["text"]
@@ -492,10 +494,10 @@ class Caller:
         sys_file = self.work / "_자동" / "cc_시스템.txt"
         sys_file.parent.mkdir(parents=True, exist_ok=True)
         sys_file.write_text("\n\n".join(t for t, _ in system_blocks), encoding="utf-8")
-        obj, raw = self._cc_run(sys_file, user, effort, max_tokens)
+        obj, raw = self._cc_run(sys_file, user, effort, max_tokens, model)
         text = obj.get("result", "")
         stop = obj.get("stop_reason") or obj.get("subtype") or ""
-        self._cc_log(tag, obj, stop)
+        self._cc_log(tag, obj, stop, model or MODEL)
         if stop in ("max_tokens", "error_max_tokens"):
             raise Stopped(f"{tag}: 출력이 최대 길이에서 잘렸습니다.")
         if not schema:
@@ -522,10 +524,11 @@ class Caller:
         except Exception:
             return None
 
-    def _cc_log(self, tag, obj, stop):
+    def _cc_log(self, tag, obj, stop, model=None):
         """구독 호출은 실제 청구가 없다. 명령줄 도구가 알려 주는 API 환산 금액만 따로 적는다(예산에 안 셈)."""
         u = obj.get("usage") or {}
         rec = {"t": datetime.datetime.now().isoformat(timespec="seconds"), "tag": tag, "stop": stop, "engine": "claude-code",
+               "model": model or MODEL,
                "usd": 0, "환산usd": round(float(obj.get("total_cost_usd") or 0), 4), "total": round(self.spent, 4),
                "input_tokens": u.get("input_tokens", 0), "output_tokens": u.get("output_tokens", 0),
                "cache_read_input_tokens": u.get("cache_read_input_tokens", 0),
@@ -1200,7 +1203,7 @@ def cmd_write(c, work, start, end):
                        "공백·부호 제외 3,000자를 넘긴 뒤 자연스러운 지점에서 끊는다. 회차 끝 규칙을 지킨다. "
                        f"첫 줄은 '{n}화. 제목', 둘째 줄은 빈 줄, 그다음 본문. 원고 외의 말은 쓰지 않는다."
                        + tail_rules(work)),
-                       effort="high")
+                       effort="high", model=WRITE_MODEL)
         title = draft.strip().splitlines()[0].strip()
         name = re.sub(r"^\d+화\.?\s*", "", title)
         safe = re.sub(r'[\\/:*?"<>|]', "", name)[:50] or "제목 없음"
@@ -1252,7 +1255,8 @@ def cmd_write(c, work, start, end):
                              "- 결과 '불필요': 비결함 목록·작가 승인 견본·규칙에 비추어 원문을 살려야 할 때. 이유에 그 근거를 적는다.\n"
                              "- 쓰지 않는 칸은 빈 문자열, 중복대상은 0.\n"
                              "두 검수자의 지적이 서로 어긋나면 규칙과 장부에 맞는 쪽을 적용하고 다른 쪽은 '불필요'로 이유를 적는다."
-                             + tail_rules(work)), effort="high", max_tokens=32000, schema=REVISE_SCHEMA)
+                             + tail_rules(work)), effort="high", max_tokens=32000, schema=REVISE_SCHEMA,
+                             model=WRITE_MODEL)
                 final, pending, extra = resolve_fixes(final, fixes, out.get("처리", []), allowed, status)
                 extra_all += extra
                 print(f"  수정 {rnd}회차: 처리 {len(allowed) - len(pending)} / 남음 {len(pending)}"
