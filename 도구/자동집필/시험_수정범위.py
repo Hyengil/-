@@ -37,7 +37,7 @@ def run(case, revise_rounds, draft=DRAFT, fixes=None, ledger_fn=default_ledger, 
     rounds = iter(revise_rounds)
     log = {"revise_prompts": [], "ledger_prompts": []}
 
-    def call(tag, system_blocks, user_text, effort="high", max_tokens=0, schema=None):
+    def call(tag, system_blocks, user_text, effort="high", max_tokens=0, schema=None, model=None):
         if tag.startswith("draft"):
             return draft
         if tag.startswith("review"):
