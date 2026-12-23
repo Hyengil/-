@@ -25,6 +25,8 @@ import sys
 import time
 from pathlib import Path
 
+import 장부압축
+
 HERE = Path(__file__).resolve().parent
 SYS_DIR = HERE.parent.parent                      # 집필시스템
 HOME = Path(os.path.expanduser("~"))
@@ -1214,6 +1216,7 @@ def cmd_write(c, work, start, end):
                    + "\n\n" + writing_rules(), True),
                   ("===== 이 작품의 기획 =====\n" + plan_files(work), True)]
     author_items = []
+    compact_failed = False
     for n in range(start, end + 1):
         arc = arc_of(state, n)
         if arc["번호"] not in state.get("arcs_done", []):
@@ -1221,9 +1224,16 @@ def cmd_write(c, work, start, end):
         if n in rows_missing(work, arc):       # 엉뚱한 회차표로 쓰지 않게, 그 화의 줄이 없으면 멈춘다
             raise Stopped(f"아크 {arc['번호']}의 회차표에 {n}화 줄이 없습니다. 아크 범위와 회차표 번호가 어긋났습니다.")
         table = read(work / "설계" / f"아크{arc['번호']:02d}_회차표.md")
+        if not compact_failed:                 # 오래된 회차의 장부를 줄인다. 실패해도 집필은 줄이지 않은 장부로 이어 간다
+            try:
+                장부압축.compact_due(c, work, n - 1)
+            except Stopped as e:
+                compact_failed = True
+                report(work, "장부 압축 실패", f"{n}화 앞에서 장부를 줄이지 못했습니다. 다음 실행 때 다시 합니다.\n{str(e)[:300]}")
+        ledger = 장부압축.view(work) or read(ledger_p) or "(비어 있음)"
         prev_p = episode_path(work, n - 1)
         prev_text = read(prev_p) if prev_p else "(첫 회차)"
-        ctx = (f"===== 장부(확정 사실) =====\n{read(ledger_p) or '(비어 있음)'}\n\n"
+        ctx = (f"===== 장부(확정 사실) =====\n{ledger}\n\n"
                f"===== 지난 회차 요약 =====\n{read(summ_p) or '(없음)'}\n\n"
                f"===== 이번 아크 회차표 =====\n{table}\n\n===== 직전 회차 전문 =====\n{prev_text}")
         print(f"{n}화")
@@ -1317,7 +1327,7 @@ def cmd_write(c, work, start, end):
                      "- 상태: 확정 / 짐작(인물의 추정·거짓말·소문. '아마 ~일 거야' 같은 말은 확정이 아니다) / "
                      "작가미결(원고가 정하지 않고 넘긴 것).\n")
         led = c.call(f"ledger{n}화", led_sys,
-                     f"===== 현재 장부 =====\n{read(ledger_p) or '(비어 있음)'}\n\n===== {n}화 (채택본) =====\n{final}\n\n"
+                     f"===== 현재 장부 =====\n{ledger}\n\n===== {n}화 (채택본) =====\n{final}\n\n"
                      "사실: 이 화에서 새로 확정되거나 바뀐 것만(인물 이름·관계·소속·부상·말투, 능력 수치, 물건·잔량, "
                      "장소, 돈, 날짜, 떡밥의 생김·회수). 장부에 이미 있는 것은 다시 쓰지 않는다. 한 항목에 하나.\n"
                      "단, 이미 장부에 있는 사실이라도 이 화에서 새 인물이 직접 보거나 전해 들었으면 그것도 이 화의 변화로 "
