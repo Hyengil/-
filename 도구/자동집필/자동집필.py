@@ -30,7 +30,7 @@ SYS_DIR = HERE.parent.parent                      # 집필시스템
 HOME = Path(os.path.expanduser("~"))
 MODEL = "claude-opus-5-6"
 WRITE_MODEL = "claude-opus-5-6"    # 회차 초안·수정에 쓰는 모델. 장부·기획은 MODEL
-REVIEW_MODEL = "claude-fable-5-2"   # 회차 냉정 검수(Claude 쪽)만 이 모델로. GPT 교차검수는 따로 돈다
+REVIEW_MODEL = "claude-opus-5-6"    # 회차 냉정 검수(Claude 쪽)만 이 모델로. GPT 교차검수는 따로 돈다
 WRITE_EFFORT = "medium"            # 초안·수정 강도. high는 한 화에 생각을 7만 토큰쯤 써서 구독 한도가 빨리 닳는다
 # 집필 프롬프트를 바꿀 때마다 올린다. 초고검사.jsonl에 같이 적혀, 판별로 초고 품질을 비교할 수 있다.
 PROMPT_VERSION = "2026-12-09d 지적추적+장부대조+대사길이"
@@ -672,7 +672,7 @@ def frequent_habits(work, top=5):
             r = json.loads(line)
         except Exception:
             continue
-        if r.get("단계") != "초고" or r.get("검사") == "미실행":
+        if r.get("단계") != "초고" or r.get("검사") == "미실행" or "\ufffd" in line:   # 글자가 깨진 옛 기록은 뺀다
             continue
         total += 1
         keys = {g.split("=")[0] for g in r.get("수치미달", [])} | set(r.get("분류", {}))
@@ -907,6 +907,14 @@ def cmd_arcs(c, work, episodes, upto=None):
                            f"회차표:\n{table}\n\n검사 결과:\n{crit}\n\n모두 반영해 회차표 전체를 다시 써라. "
                            "파일 내용 외의 말은 쓰지 않는다.", effort="high")
         write(work / "설계" / fname, table)
+        if rows_missing(work, a):              # 모델이 회차 번호를 다르게 매기면 집필 때 회차표가 어긋난다
+            table = c.call(f"아크{a['번호']}-번호", system,
+                           f"회차표:\n{table}\n\n이 회차표의 회차 번호가 정해진 범위와 다르다. 내용은 그대로 두고 정확히 "
+                           f"{a['시작화']}화부터 {a['끝화']}화까지 한 화에 한 줄이 되게 다시 써라(첫 칸은 숫자만). "
+                           "줄이 더 많으면 사건을 합친다. 파일 내용 외의 말은 쓰지 않는다.", effort="medium")
+            write(work / "설계" / fname, table)
+            if rows_missing(work, a):
+                raise Stopped(f"아크 {a['번호']} 회차표의 회차 번호가 {a['시작화']}~{a['끝화']}화와 맞지 않습니다.")
         state["arcs_done"].append(a["번호"])
         save_state(work, state)
     report(work, "아크 설계 끝", "아크 목록: 설계\\아크목록.md" + ("\n" + "\n".join(issues) if issues else ""))
@@ -1099,6 +1107,22 @@ def knowers(work, target, upto):
     return who
 
 
+def table_rows(table):
+    """회차표에 실제로 줄이 있는 회차 번호들. '9 (참조)'처럼 참고로 옮겨 적은 줄은 뺀다."""
+    out = set()
+    for ln in table.splitlines():
+        m = re.match(r"\|\s*\**(\d{1,3})\**\s*(\||<br>|\()", ln)
+        if m and "참조" not in ln.split("|")[1]:
+            out.add(int(m.group(1)))
+    return out
+
+
+def rows_missing(work, arc):
+    """아크 범위의 회차 가운데 그 아크 회차표에 줄이 없는 것."""
+    rows = table_rows(read(work / "설계" / f"아크{arc['번호']:02d}_회차표.md"))
+    return [n for n in range(arc["시작화"], arc["끝화"] + 1) if n not in rows]
+
+
 def arc_of(state, n):
     for a in state["arcs"]:
         if a["시작화"] <= n <= a["끝화"]:
@@ -1137,7 +1161,11 @@ def run_lint(path):
     def go(extra):
         r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(lint),
                             "-Path", str(path)] + extra, capture_output=True, timeout=180)
-        return ((r.stdout or b"") + (r.stderr or b"")).decode("utf-8", errors="replace").strip()
+        raw = (r.stdout or b"") + (r.stderr or b"")
+        try:                                   # 한글 윈도우의 PowerShell은 cp949로 내보내는 일이 많다
+            return raw.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return raw.decode("cp949", errors="replace").strip()
     try:
         brief = go(["-Brief"])
         detail = go([])
@@ -1190,6 +1218,8 @@ def cmd_write(c, work, start, end):
         arc = arc_of(state, n)
         if arc["번호"] not in state.get("arcs_done", []):
             raise Stopped(f"{n}화가 속한 아크 {arc['번호']}의 회차표가 아직 없습니다. arcs를 먼저 돌리세요.")
+        if n in rows_missing(work, arc):       # 엉뚱한 회차표로 쓰지 않게, 그 화의 줄이 없으면 멈춘다
+            raise Stopped(f"아크 {arc['번호']}의 회차표에 {n}화 줄이 없습니다. 아크 범위와 회차표 번호가 어긋났습니다.")
         table = read(work / "설계" / f"아크{arc['번호']:02d}_회차표.md")
         prev_p = episode_path(work, n - 1)
         prev_text = read(prev_p) if prev_p else "(첫 회차)"
@@ -1199,6 +1229,8 @@ def cmd_write(c, work, start, end):
         print(f"{n}화")
         draft = c.call(f"draft{n}화", sys_write, (ctx,
                        f"{n}화를 써라. 회차표의 {n}화 줄이 정한 사건을 쓰고, 장부와 모순되지 않게 한다. "
+                       "이미 쓴 회차(장부·직전 회차)와 회차표의 세부가 다르면 이미 쓴 쪽을 지키면서 그 줄이 맡은 사건의 "
+                       "결과를 이룬다. 기획의 회차 번호가 회차표와 다르면 회차표를 따른다. "
                        "장부의 '아는 인물'(그 사실 항목과 뒤 회차의 '알게 됨' 항목을 합친 것)에 없는 인물은 그 사실을 "
                        "아는 듯 말하지 않고, '짐작'은 사실처럼 서술하지 않으며, "
                        "'작가미결'은 이 화에서 확정하지 않는다. "
