@@ -32,7 +32,7 @@ SYS_DIR = HERE.parent.parent                      # 집필시스템
 HOME = Path(os.path.expanduser("~"))
 MODEL = "claude-opus-5-6"
 WRITE_MODEL = "claude-opus-5-6"    # 회차 초안·수정에 쓰는 모델. 장부·기획은 MODEL
-REVIEW_MODEL = "claude-opus-5-6"    # 회차 냉정 검수(Claude 쪽)만 이 모델로. GPT 교차검수는 따로 돈다
+REVIEW_MODEL = "claude-fable-5-2"  # 회차 냉정 검수(Claude 쪽)만 이 모델로. GPT 교차검수는 따로 돈다
 WRITE_EFFORT = "medium"            # 초안·수정 강도. high는 한 화에 생각을 7만 토큰쯤 써서 구독 한도가 빨리 닳는다
 # 집필 프롬프트를 바꿀 때마다 올린다. 초고검사.jsonl에 같이 적혀, 판별로 초고 품질을 비교할 수 있다.
 PROMPT_VERSION = "2026-12-09d 지적추적+장부대조+대사길이"
