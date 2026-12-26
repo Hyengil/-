@@ -1272,7 +1272,8 @@ def cmd_write(c, work, start, end):
                       "- 방향: 무엇을 어떻게 바꾸고 무엇은 그대로 둘지.\n"
                       "author_needed: 규칙·기획으로 정할 수 없어 작가만 정할 수 있는 것(대개 비어 있다). "
                       "규칙으로 정할 수 있는 것은 must_fix에 넣는다." + review_focus)
-        rev = c.call(f"review{n}화", sys_review, review_ask, effort="medium", max_tokens=16000, schema=REVIEW_SCHEMA,
+        # 상한을 넘으면 Claude Code가 답을 나눠 이어 쓰고 마지막 조각만 돌려준다(앞쪽 지적이 사라진다). 페이블은 생각까지 2~3만을 쓴다
+        rev = c.call(f"review{n}화", sys_review, review_ask, effort="medium", max_tokens=64000, schema=REVIEW_SCHEMA,
                      model=REVIEW_MODEL)
         fixes = [dict(f, 출처="Claude") for f in rev["must_fix"]]
         author_needed = list(rev["author_needed"])
